@@ -1,0 +1,38 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Images are pinned by tag and digest; Renovate keeps both current. Nothing merges itself: merging to main deploys (doco-cd), so every update waits for your review. README.md, 'Updates'.",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "labels": ["dependencies"],
+  "pip_requirements": {
+    "enabled": false
+  },
+  "pip-compile": {
+    "managerFilePatterns": ["/^ci/requirements\\.txt$/"]
+  },
+  "packageRules": [
+    {
+      "description": "A PostgreSQL major upgrade needs a dump and restore; it can never be a plain image bump",
+      "matchPackageNames": ["postgres", "docker.io/library/postgres"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": "ip-valet publishes no releases yet: its images follow its main branch (tag main, new digests). The API and sso-web come from the same repository and speak one API, so they move together, in one pull request",
+      "matchPackageNames": ["ghcr.io/patrickh298/ip-valet-*"],
+      "groupName": "ip-valet images"
+    },
+    {
+      "description": "The authentik outpost follows authentik itself (PatrickH298/authentik-server): patches for the running release line apart from the next line, as there. CI fails while the outpost would be newer than the authentik it serves",
+      "matchPackageNames": ["ghcr.io/goauthentik/proxy"],
+      "separateMinorPatch": true
+    },
+    {
+      "description": "CI-only tooling cannot affect the deployed stack: one grouped pull request",
+      "matchManagers": ["github-actions", "pip-compile"],
+      "groupName": "CI tooling"
+    }
+  ]
+}

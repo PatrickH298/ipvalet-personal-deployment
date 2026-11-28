@@ -1,0 +1,294 @@
+# ip-valet on the ip-valet VM, behind the Traefik + CrowdSec ingress stack
+# (PatrickH298/traefik-crowdsec). doco-cd deploys this file from main.
+#
+# Built from ip-valet's own example (deploy/compose.example.yaml in
+# PatrickH298/ip-valet), with these deliberate differences (README.md,
+# "Design"):
+#   - images pinned as tag@digest, updated by Renovate;
+#   - state bind-mounted under /srv (the data disk);
+#   - secrets only as files under /srv/secrets/ip-valet, one directory per
+#     service, and sso-web's rules in /srv/ip-valet/config/sso-web: never in
+#     this repository (it is public), no ${VAR} placeholders, no env files;
+#   - no published ports: Traefik reaches each service over a network it
+#     shares with that service alone (ingress/compose.override.yaml), and the
+#     API, admin API included, only with a client certificate (mTLS). Without
+#     the ingress, nothing outside reaches them: only a container attached to
+#     their Docker networks could;
+#   - one network per pair of containers that talk, and nothing else on it;
+#   - every container has a read-only root filesystem, drops its
+#     capabilities and runs without root (PostgreSQL's entrypoint aside), and
+#     each image's own healthcheck applies.
+#
+# Host names and Traefik's addresses are the only host-specific values here,
+# and neither is secret.
+
+name: ip-valet
+
+x-logging: &logging
+  # Docker's "local" driver rotates and compresses, as in the ingress stack.
+  driver: local
+  options:
+    max-size: 10m
+    max-file: "5"
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  logging: *logging
+
+services:
+  # The database, on the "db" network with the API alone: nothing else can
+  # reach it, and it has no route out.
+  postgres:
+    image: docker.io/library/postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+    <<: *hardening
+    # The image's entrypoint starts as root, takes ownership of the data
+    # directory and drops to the postgres user (uid 70): these capabilities
+    # only.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    environment:
+      POSTGRES_DB: ipvalet
+      POSTGRES_USER: ipvalet
+      # Set when the data directory is initialised; the API's database-url
+      # holds the same password (README.md, "Secrets").
+      POSTGRES_PASSWORD_FILE: /run/secrets/password
+    healthcheck:
+      test: ["CMD", "pg_isready", "--dbname", "ipvalet", "--username", "ipvalet"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+      start_interval: 2s
+    stop_grace_period: 60s
+    mem_limit: 256m
+    pids_limit: 128
+    networks:
+      db: {}
+    tmpfs:
+      - /var/run/postgresql:size=1m,uid=70,gid=70,mode=3775,noexec,nosuid,nodev
+      - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+    volumes:
+      # The raw data directory (PostgreSQL 18 keeps it in 18/docker below
+      # this). Backups use pg_dump instead (README.md).
+      - type: bind
+        source: /srv/ip-valet/postgres
+        target: /var/lib/postgresql
+        bind:
+          create_host_path: true
+      # password, readable by uid 70 (README.md). create_host_path: false, so
+      # Docker never creates a secrets directory with the wrong owner: until
+      # it exists, the service is not created.
+      - type: bind
+        source: /srv/secrets/ip-valet/postgres
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+
+  # The API server, at ipvalet-api.holderhub.net through Traefik, with a client
+  # certificate from ip-valet's CA only: workers and clients elsewhere, the
+  # dashboard and you. One listener, :8080, serves everything: the client and
+  # worker APIs, the admin API under /v1/admin/ (admin keys only), /healthz
+  # and /readyz. sso-web here calls it directly, with a client key. Its
+  # healthcheck (the image's) asks /readyz, which needs the database too.
+  # No route out: every network it is on is internal.
+  api:
+    image: ghcr.io/patrickh298/ip-valet-api:main@sha256:fba8cf2b92923d484cbb28be73a132edeb2e3ba7925a31384f153fa79beba208
+    <<: *hardening
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # postgres://ipvalet:<password>@postgres:5432/ipvalet?sslmode=disable,
+      # over the db network.
+      IPVALET_DATABASE_URL_FILE: /run/secrets/database-url
+      IPVALET_LISTEN_ADDR: ":8080"
+      # No /metrics: nothing scrapes them, and they need no key.
+      IPVALET_METRICS: "false"
+      # Believe X-Forwarded-For from Traefik's address on edge-ipvalet-api
+      # only (ingress/compose.override.yaml). Clients' addresses go into the
+      # audit log and the failed-authentication throttle.
+      IPVALET_TRUSTED_PROXIES: 172.30.250.2
+    stop_grace_period: 20s
+    mem_limit: 256m
+    pids_limit: 256
+    networks:
+      edge-ipvalet-api: {}
+      sso-api: {}
+      db: {}
+    volumes:
+      # database-url, readable by uid 65532 (README.md).
+      - type: bind
+        source: /srv/secrets/ip-valet/api
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: edge-ipvalet-api
+      traefik.http.routers.ipvalet-api.rule: Host(`ipvalet-api.holderhub.net`)
+      traefik.http.routers.ipvalet-api.service: ipvalet-api
+      # mTLS only: Traefik refuses the TLS handshake unless the client
+      # presents a certificate from ip-valet's client CA
+      # (traefik/client-ca/ipvalet.pem on the host). The API then still
+      # authenticates every call with its own keys, whose kind decides what
+      # they may do, and which, unlike certificates, can be revoked one by one.
+      traefik.http.routers.ipvalet-api.tls.options: mtls-ipvalet@file
+      traefik.http.services.ipvalet-api.loadbalancer.server.port: "8080"
+
+  # The registration site, behind authentik twice over: Traefik lets nobody
+  # reach it without an authentik session (forward auth through the outpost
+  # below), and the site then signs people in itself with OpenID Connect, which
+  # with that session needs no further prompt. The address-detection hosts are
+  # not behind forward auth: the page's script calls them without cookies, and
+  # they answer only with a token the signed-in page issued. Its healthcheck
+  # (the image's) asks /healthz; it starts once the API is healthy.
+  sso-web:
+    image: ghcr.io/patrickh298/ip-valet-sso-web:main@sha256:e0a5e2d2fe423beffa1a15bd10c866363a5aa7881c37eebf2199a28e10a07934
+    <<: *hardening
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      IPVALET_SSO_PUBLIC_URL: https://bytebandit.holderhub.net
+      # Directly, over the sso-api network: no certificate needed, and nothing
+      # leaves the VM.
+      IPVALET_SSO_API_URL: http://api:8080
+      IPVALET_SSO_API_KEY_FILE: /run/secrets/api-key
+      IPVALET_SSO_PROVIDER: oidc
+      # authentik's OAuth2 provider for application "ip-valet" (README.md).
+      # Reached at its public URL, over sso-web's own way out.
+      IPVALET_SSO_OIDC_ISSUER: https://auth.holderhub.net/application/o/ip-valet/
+      IPVALET_SSO_OIDC_CLIENT_ID: ip-valet
+      IPVALET_SSO_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc-client-secret
+      # authentik sends groups with the profile scope.
+      IPVALET_SSO_OIDC_SCOPES: openid profile email
+      # Ends the authentik session, and with it the outpost's.
+      IPVALET_SSO_LOGOUT_URL: https://auth.holderhub.net/application/o/ip-valet/end-session/
+      # The address the site detects is what people register with one click:
+      # believe X-Forwarded-For from Traefik's address on edge-ipvalet-site
+      # and nothing else (ingress/compose.override.yaml).
+      IPVALET_SSO_TRUSTED_PROXIES: 172.30.251.2
+      IPVALET_SSO_SECURE_COOKIES: "true"
+      # Address detection for the other family: ipv4-detect has an A record
+      # only, ipv6-detect an AAAA record only, both served by this listener.
+      IPVALET_SSO_DETECT_LISTEN_ADDR: ":8092"
+      IPVALET_SSO_DETECT_V4_URL: https://ipv4-detect.holderhub.net/detect
+      IPVALET_SSO_DETECT_V6_URL: https://ipv6-detect.holderhub.net/detect
+      # Who may register what: the rules, on the data disk, so they stay out
+      # of this public repository and survive a rebuild of the VM (README.md,
+      # "Rules"). Read at start: restart sso-web after changing them.
+      IPVALET_SSO_RULES_FILE: /config/rules.conf
+    stop_grace_period: 20s
+    mem_limit: 128m
+    pids_limit: 128
+    networks:
+      edge-ipvalet-site: {}
+      sso-api: {}
+      sso-egress: {}
+    volumes:
+      # api-key and oidc-client-secret, readable by uid 65532 (README.md).
+      - type: bind
+        source: /srv/secrets/ip-valet/sso-web
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+      # rules.conf, readable by uid 65532. The directory, not the file, so a
+      # replaced file shows on the next restart.
+      - type: bind
+        source: /srv/ip-valet/config/sso-web
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: edge-ipvalet-site
+      traefik.http.routers.ipvalet-site.rule: Host(`bytebandit.holderhub.net`)
+      traefik.http.routers.ipvalet-site.service: ipvalet-site
+      # Defined on the outpost below. Should the outpost be gone, the router
+      # fails instead of serving the site without authentication.
+      traefik.http.routers.ipvalet-site.middlewares: ipvalet-authentik@docker
+      traefik.http.services.ipvalet-site.loadbalancer.server.port: "8091"
+      traefik.http.routers.ipvalet-detect.rule: Host(`ipv4-detect.holderhub.net`) || Host(`ipv6-detect.holderhub.net`)
+      traefik.http.routers.ipvalet-detect.service: ipvalet-detect
+      traefik.http.services.ipvalet-detect.loadbalancer.server.port: "8092"
+      # sso-web sets its own CSP, frame and referrer policies, so it does not
+      # take secure-headers@file, which would overwrite them with weaker ones.
+
+  # authentik proxy outpost for forward authentication, in front of the site.
+  # authentik itself runs on its own VM (PatrickH298/authentik-server), whose
+  # embedded outpost cannot serve this one (README.md there, "Forward
+  # authentication"). Same version as that authentik: CI checks it.
+  authentik-outpost:
+    image: ghcr.io/goauthentik/proxy:2026.8.7@sha256:fb5173f4f41add451f20b65490248ddaebea70ff0b552ec7b2520ebfdaf61d36
+    <<: *hardening
+    environment:
+      AUTHENTIK_HOST: https://auth.holderhub.net
+      AUTHENTIK_INSECURE: "false"
+      # The outpost's token, from authentik (README.md), read from the file.
+      AUTHENTIK_TOKEN: file:///run/secrets/token
+      # Believe X-Forwarded-For and X-Forwarded-Host from Traefik's address on
+      # edge-ipvalet-outpost only (ingress/compose.override.yaml). The
+      # default trusts every private range.
+      AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS: 172.30.252.2/32
+    # The image's own healthcheck applies. Sessions live in /dev/shm (TMPDIR),
+    # writable despite the read-only root filesystem, and end with the
+    # container: people then pass through authentik again, without a prompt
+    # while their authentik session lasts.
+    stop_grace_period: 20s
+    mem_limit: 256m
+    pids_limit: 256
+    networks:
+      edge-ipvalet-outpost:
+        # The name Traefik's forward-auth middleware calls it by.
+        aliases: [ipvalet-outpost]
+      outpost-egress: {}
+    volumes:
+      # token, readable by uid 1000 (README.md).
+      - type: bind
+        source: /srv/secrets/ip-valet/outpost
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: edge-ipvalet-outpost
+      # The outpost's own pages (sign-in callback, sign-out) on the site's
+      # host. The longer rule wins over the site's router.
+      traefik.http.routers.ipvalet-outpost.rule: Host(`bytebandit.holderhub.net`) && PathPrefix(`/outpost.goauthentik.io/`)
+      traefik.http.routers.ipvalet-outpost.service: ipvalet-outpost
+      traefik.http.services.ipvalet-outpost.loadbalancer.server.port: "9000"
+      # The forward-auth middleware the site's router uses. Safe only because
+      # the ingress drops clients' X-Forwarded-* and aliasing headers. No
+      # authResponseHeaders: sso-web reads none of authentik's headers, and
+      # does its own sign-in.
+      traefik.http.middlewares.ipvalet-authentik.forwardauth.address: http://ipvalet-outpost:9000/outpost.goauthentik.io/auth/traefik
+      traefik.http.middlewares.ipvalet-authentik.forwardauth.trustForwardHeader: "true"
+
+networks:
+  # Created by the ingress stack from ingress/compose.override.yaml: each is
+  # shared by Traefik and one service alone, internal, with Traefik at a fixed
+  # address that service trusts.
+  edge-ipvalet-api:
+    external: true
+  edge-ipvalet-site:
+    external: true
+  edge-ipvalet-outpost:
+    external: true
+  # The API to PostgreSQL. Never rename a deployed network's key: Compose
+  # refuses to reuse the network under another one.
+  db:
+    internal: true
+  # sso-web to the API's client listener.
+  sso-api:
+    internal: true
+  # sso-web's way out, to authentik (OpenID Connect).
+  sso-egress: {}
+  # The outpost's way out, to authentik (API and websocket).
+  outpost-egress: {}

@@ -1,0 +1,22 @@
+# This repository is public. Secrets live on the host only, under
+# /srv/secrets/ip-valet (README.md); nothing like them belongs here.
+.env
+*.env
+secrets/
+# Keys and certificates: the client CA's key never leaves your own machine,
+# and client keys never leave the client.
+*.key
+*.pem
+*.crt
+*.csr
+*.p12
+# Database dumps from a restore.
+*.dump
+*.sql
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
