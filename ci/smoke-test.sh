@@ -9,8 +9,9 @@
 #     published ports; PostgreSQL with no network at all, the API with no
 #     route out;
 #   - each network holding exactly the containers README.md says;
-#   - the API through Traefik only with a client certificate from ip-valet's
-#     CA, and then answering a worker; the admin API on the admin network only;
+#   - the API and the admin API through Traefik only with a client
+#     certificate from each one's own CA, and then answering a worker and an
+#     admin; the admin API out of sso-web's reach;
 #   - the site only after authentik sign-in (forward auth through the outpost),
 #     then sso-web's own OpenID Connect sign-in, and a registration reaching
 #     the API; the detection hosts without forward auth;
@@ -98,22 +99,23 @@ detect4_host=$(host_of "$(cfg '.services["sso-web"].labels["traefik.http.routers
 detect6_host=$(cfg '.services["sso-web"].labels["traefik.http.routers.ipvalet-detect.rule"]' | sed -E 's/.*\|\| Host\(`([^`]+)`\).*/\1/')
 auth_url=$(cfg '.services["authentik-outpost"].environment.AUTHENTIK_HOST')
 auth_host=${auth_url#https://}
+admin_host=$(host_of "$(cfg '.services.api.labels["traefik.http.routers.ipvalet-admin.rule"]')")
 admin_addr=$(cfg '.services.api.environment.IPVALET_ADMIN_LISTEN_ADDR')
 oidc_client_id=$(cfg '.services["sso-web"].environment.IPVALET_SSO_OIDC_CLIENT_ID')
 oidc_slug=$(cfg '.services["sso-web"].environment.IPVALET_SSO_OIDC_ISSUER' | sed -E 's#.*/application/o/([^/]+)/$#\1#')
 realm=$(cfg '[.services["sso-web"].environment | to_entries[] | select(.key | startswith("IPVALET_SSO_RULE_")) | .value | capture("realm=(?<r>[^ ]+)").r] | unique | first')
 group=$(cfg '[.services["sso-web"].environment | to_entries[] | select(.key | startswith("IPVALET_SSO_RULE_")) | .value | select(test("manual=yes")) | capture("group=(?<g>[^ ]+)").g] | first')
-for v in site_host api_host detect4_host detect6_host auth_host admin_addr oidc_client_id oidc_slug realm group; do
+for v in site_host api_host admin_host detect4_host detect6_host auth_host admin_addr oidc_client_id oidc_slug realm group; do
   [ -n "${!v}" ] && [ "${!v}" != null ] || fail "could not read $v from compose.yml"
 done
-pass "read from compose.yml: site $site_host, API $api_host, detection $detect4_host and $detect6_host, authentik $auth_host"
+pass "read from compose.yml: site $site_host, API $api_host, admin API $admin_host, detection $detect4_host and $detect6_host, authentik $auth_host"
 
 # curl to this machine's published ports with the test CA, never through a
 # proxy from the environment.
 c() {
   env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy -u ALL_PROXY -u all_proxy \
     curl -sS --max-time 20 --cacert "$pki/server-ca.pem" \
-    --resolve "$site_host:443:127.0.0.1" --resolve "$api_host:443:127.0.0.1" \
+    --resolve "$site_host:443:127.0.0.1" --resolve "$api_host:443:127.0.0.1" --resolve "$admin_host:443:127.0.0.1" \
     --resolve "$detect4_host:443:127.0.0.1" --resolve "$detect6_host:443:127.0.0.1" \
     --resolve "$auth_host:443:127.0.0.1" "$@"
 }
@@ -121,8 +123,8 @@ c() {
 # --- certificates ------------------------------------------------------------------
 log "test certificates"
 # A server CA and one certificate for every host name (Let's Encrypt cannot
-# issue here), and ip-valet's client CA with a worker's certificate, as
-# README.md issues them, plus a certificate from another CA.
+# issue here); ip-valet's client CA with a worker's certificate and the admin
+# CA with an admin's, as README.md issues them; a certificate from another CA.
 make_ca() { # <name> <subject>
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj "/CN=$2" \
     -addext "basicConstraints=critical,CA:TRUE,pathlen:0" -addext "keyUsage=critical,keyCertSign,cRLSign" \
@@ -140,15 +142,18 @@ issue() { # <ca> <name> <subject> <extensions...>
 make_ca server-ca "smoke server CA"
 issue server-ca server "$site_host" basicConstraints=critical,CA:FALSE keyUsage=critical,digitalSignature \
   extendedKeyUsage=serverAuth \
-  "subjectAltName=DNS:$site_host,DNS:$api_host,DNS:$detect4_host,DNS:$detect6_host,DNS:$auth_host"
+  "subjectAltName=DNS:$site_host,DNS:$api_host,DNS:$admin_host,DNS:$detect4_host,DNS:$detect6_host,DNS:$auth_host"
 make_ca ipvalet "smoke ip-valet client CA"
 issue ipvalet worker smoke-worker basicConstraints=critical,CA:FALSE keyUsage=critical,digitalSignature \
+  extendedKeyUsage=clientAuth
+make_ca ipvalet-admin "smoke ip-valet admin CA"
+issue ipvalet-admin admin smoke-admin basicConstraints=critical,CA:FALSE keyUsage=critical,digitalSignature \
   extendedKeyUsage=clientAuth
 make_ca rogue-ca "smoke rogue CA"
 issue rogue-ca rogue smoke-rogue basicConstraints=critical,CA:FALSE keyUsage=critical,digitalSignature \
   extendedKeyUsage=clientAuth
 install -m 0644 "$pki/server-ca.pem" "$tmp/ca/ca.pem"
-pass "server, client and rogue certificates"
+pass "server, worker, admin and rogue certificates"
 
 # --- the ingress stack, as on the VM ---------------------------------------------------
 log "ingress stack"
@@ -166,6 +171,7 @@ tls:
       keyFile: /etc/traefik/dynamic/smoke.local/key.pem
 EOF
 install -m 0644 "$pki/ipvalet.pem" "$tmp/ingress/traefik/client-ca/ipvalet.pem"
+install -m 0644 "$pki/ipvalet-admin.pem" "$tmp/ingress/traefik/client-ca/ipvalet-admin.pem"
 compose_file=compose.yaml:compose.override.yaml
 if [ "$SMOKE_SANDBOX" = true ]; then
   cp ci/sandbox/ingress.yaml "$tmp/ingress/compose.sandbox.yaml"
@@ -174,7 +180,7 @@ fi
 {
   echo "DOCKER_GID=$(getent group docker | cut -d: -f3)"
   echo "COMPOSE_FILE=$compose_file"
-  echo "MTLS_CLIENT_CAS=ipvalet"
+  echo 'MTLS_CLIENT_CAS="ipvalet ipvalet-admin"'
   # Nowhere: Let's Encrypt must not be asked for these names from CI.
   echo "ACME_CA_SERVER=https://127.0.0.1:9/directory"
 } >"$tmp/ingress/.env"
@@ -215,14 +221,18 @@ log "ip-valet: database and API"
 stack up -d --wait --wait-timeout 300 postgres api
 pass "postgres and api up"
 
-admin_url=http://$admin_addr
 admin_key=$(docker exec ip-valet-api-1 ipvalet-api create-admin-key --name smoke --expires 1d | grep -oE 'ipv_[a-z2-7]+_[a-z2-7]+' | head -1)
 [ -n "$admin_key" ] || fail "create-admin-key printed no key"
+# Through Traefik, with the admin CA's certificate, as from your machine.
+with_admin_cert=(--cert "$pki/admin.pem" --key "$pki/admin.key")
 admin() { # <method> <path> [json]
-  env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
-    curl -sS --fail-with-body --max-time 10 -X "$1" -H "Authorization: Bearer $admin_key" \
-    -H 'Content-Type: application/json' ${3:+--data "$3"} "$admin_url$2"
+  c --fail-with-body "${with_admin_cert[@]}" -X "$1" -H "Authorization: Bearer $admin_key" \
+    -H 'Content-Type: application/json' ${3:+--data "$3"} "https://$admin_host$2"
 }
+for _ in $(seq 1 30); do
+  [ "$(c -o /dev/null -w '%{http_code}' "${with_admin_cert[@]}" "https://$admin_host/healthz" || true)" = 200 ] && break
+  sleep 2
+done
 admin POST /v1/admin/realms "{\"name\": \"$realm\"}" >/dev/null
 worker_id=$(admin POST /v1/admin/workers '{"name": "smoke", "label": "smoke worker", "ipv4": true, "ipv6": true}' | jq -r .id)
 admin POST "/v1/admin/workers/$worker_id/subscriptions" "{\"realm\": \"$realm\", \"user\": \"*\", \"group\": \"*\"}" >/dev/null
@@ -232,7 +242,7 @@ worker_key=$(admin POST /v1/admin/keys "{\"kind\": \"worker\", \"worker_id\": \"
 for v in worker_id client_id client_key worker_key; do
   [ -n "${!v}" ] && [ "${!v}" != null ] || fail "admin API: no $v"
 done
-pass "admin API from the host at $admin_url: realm $realm, a worker, sso-web's client and keys"
+pass "admin API at https://$admin_host with the admin certificate: realm $realm, a worker, sso-web's client and keys"
 
 # --- authentik: what README.md has you create in its admin interface -------------------------------
 log "authentik: providers, applications and the outpost"
@@ -339,10 +349,9 @@ expect_members edge-ipvalet-api ingress-traefik-1 ip-valet-api-1
 expect_members edge-ipvalet-site ingress-traefik-1 ip-valet-sso-web-1
 expect_members edge-ipvalet-outpost ingress-traefik-1 ip-valet-authentik-outpost-1
 expect_members ip-valet_sso-api ip-valet-api-1 ip-valet-sso-web-1
-expect_members ip-valet_admin ip-valet-api-1
 expect_members ip-valet_sso-egress ip-valet-sso-web-1
 expect_members ip-valet_outpost-egress ip-valet-authentik-outpost-1
-for net in edge-ipvalet-api edge-ipvalet-site edge-ipvalet-outpost ip-valet_sso-api ip-valet_admin; do
+for net in edge-ipvalet-api edge-ipvalet-site edge-ipvalet-outpost ip-valet_sso-api; do
   [ "$(docker network inspect -f '{{.Internal}}' "$net")" = true ] || fail "$net is not internal"
 done
 edge=$(members edge)
@@ -357,25 +366,28 @@ has_default_route ip-valet-sso-web-1 || fail "sso-web has no route out"
 has_default_route ip-valet-authentik-outpost-1 || fail "the outpost has no route out"
 pass "the API has no route out; sso-web and the outpost have one each"
 
-# The admin listener: only on the admin network. A container at Traefik's
-# address on edge-ipvalet-api cannot reach it.
-api_on_edge=$(docker inspect -f '{{with index .NetworkSettings.Networks "edge-ipvalet-api"}}{{.IPAddress}}{{end}}' ip-valet-api-1)
-admin_port=${admin_addr##*:}
-# The PostgreSQL image, already pulled and pinned, has BusyBox's wget.
-if docker run --rm --network edge-ipvalet-api --entrypoint wget "$(cfg .services.postgres.image)" \
-  -q -T 5 -O /dev/null "http://$api_on_edge:$admin_port/healthz" 2>/dev/null; then
-  fail "the admin API answers on edge-ipvalet-api"
-fi
-pass "the admin API is not on Traefik's network"
+# The admin listener is on the API's address on edge-ipvalet-api only: from
+# sso-api, where sso-web is, the client listener answers and it does not.
+from_sso_api() { # <url>; the PostgreSQL image, pinned and pulled, has BusyBox's wget
+  docker run --rm --network ip-valet_sso-api --entrypoint wget "$(cfg .services.postgres.image)" -q -T 5 -O /dev/null "$1"
+}
+from_sso_api http://api:8080/healthz || fail "the client listener does not answer on sso-api"
+! from_sso_api "http://api:${admin_addr##*:}/healthz" 2>/dev/null || fail "the admin API answers on sso-api, where sso-web is"
+pass "from sso-api, the client listener answers and the admin API does not"
+# For when the ingress is down: the VM itself reaches the admin listener
+# (README.md, "Administration").
+[ "$(env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+  "http://$admin_addr/healthz")" = 200 ] || fail "the VM does not reach the admin listener at $admin_addr"
+pass "the VM itself reaches the admin listener at $admin_addr"
 
 # --- the API through Traefik: mTLS ------------------------------------------------------------------
-log "the API: client certificates"
-tls_alert() { # <alert> [curl options...]: the server ends the handshake with that alert
+log "the API and the admin API: client certificates"
+tls_alert() { # <host> <alert> [curl options...]: the server ends the handshake with that alert
   # With TLS 1.3 the alert comes after the client's last handshake message,
   # so a client must send a request to see it: curl does.
-  local want=$1 out
-  shift
-  out=$(c -o /dev/null "$@" "https://$api_host/healthz" 2>&1 || true)
+  local host=$1 want=$2 out
+  shift 2
+  out=$(c -o /dev/null "$@" "https://$host/healthz" 2>&1 || true)
   grep -q "alert $want" <<<"$out"
 }
 for _ in $(seq 1 30); do
@@ -385,10 +397,19 @@ done
 [ "$(c -o /dev/null -w '%{http_code}' --cert "$pki/worker.pem" --key "$pki/worker.key" "https://$api_host/healthz")" = 200 ] ||
   fail "with a certificate from ip-valet's CA, https://$api_host/healthz does not answer 200"
 pass "with ip-valet's client certificate: 200"
-tls_alert 'certificate required' || fail "without a certificate, the handshake did not fail with 'certificate required'"
-pass "without a certificate: handshake refused"
-tls_alert 'unknown ca' --cert "$pki/rogue.pem" --key "$pki/rogue.key" || fail "a certificate from another CA was not refused with 'unknown ca'"
-pass "with another CA's certificate: handshake refused"
+tls_alert "$api_host" 'certificate required' || fail "API without a certificate: the handshake did not fail with 'certificate required'"
+pass "API without a certificate: handshake refused"
+tls_alert "$api_host" 'unknown ca' --cert "$pki/rogue.pem" --key "$pki/rogue.key" || fail "API with another CA's certificate: not refused with 'unknown ca'"
+pass "API with another CA's certificate: handshake refused"
+tls_alert "$api_host" 'unknown ca' "${with_admin_cert[@]}" || fail "the admin certificate opened the client API"
+pass "API with the admin certificate: handshake refused"
+[ "$(c -o /dev/null -w '%{http_code}' "${with_admin_cert[@]}" "https://$admin_host/healthz")" = 200 ] ||
+  fail "with the admin certificate, https://$admin_host/healthz does not answer 200"
+pass "admin API with the admin certificate: 200"
+tls_alert "$admin_host" 'certificate required' || fail "admin API without a certificate: the handshake did not fail with 'certificate required'"
+pass "admin API without a certificate: handshake refused"
+tls_alert "$admin_host" 'unknown ca' --cert "$pki/worker.pem" --key "$pki/worker.key" || fail "a worker's certificate opened the admin API"
+pass "admin API with a worker's certificate: handshake refused"
 
 desired=$(c --fail-with-body --cert "$pki/worker.pem" --key "$pki/worker.key" -H "Authorization: Bearer $worker_key" \
   -H 'X-Forwarded-For: 198.51.100.77' "https://$api_host/v1/worker/desired-state")

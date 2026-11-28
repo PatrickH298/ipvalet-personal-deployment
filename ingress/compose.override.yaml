@@ -14,8 +14,8 @@
 #
 # Each network:
 #  - internal: it only carries Traefik's requests to the service;
-#  - its own subnet, with Traefik at .2, outside the ip_range the service
-#    gets its address from, so nothing can take Traefik's address first;
+#  - its own subnet, with Traefik at .2, outside the ip_range services get
+#    their addresses from, so nothing can take Traefik's address first;
 #  - no IPv6: clients' addresses arrive on edge, and Traefik passes them on
 #    in X-Forwarded-For.
 # Never rename a network once deployed: Compose refuses to reuse a network
@@ -32,7 +32,9 @@ services:
         ipv4_address: 172.30.252.2
 
 networks:
-  # Traefik to the API's client listener (mTLS router).
+  # Traefik to the API: its client listener and its admin listener, both
+  # mTLS routers. The API has the fixed address .3 here (compose.yml), for
+  # the admin listener.
   edge-ipvalet-api:
     name: edge-ipvalet-api
     internal: true

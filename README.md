@@ -19,8 +19,8 @@ must never hold one.
  internet ──► Traefik ─┤                             │
   + CrowdSec           │                          "sso-api"
   (ingress stack)      │                             ▼
-                       ├──"edge-ipvalet-api"─────► API :8080 ◄── workers and clients elsewhere (client certificate)
-                       │   mTLS only                 │  :8081 admin, on "admin" only ◄── the VM (SSH tunnel)
+                       ├──"edge-ipvalet-api"─────► API :8080  client API ◄── workers, clients (CA "ipvalet")
+                       │   mTLS only                 │  :8081  admin API  ◄── dashboard, you (CA "ipvalet-admin")
                        │                             │
                        │                       Unix socket (no network)
                        │                             ▼
@@ -36,10 +36,14 @@ must never hold one.
 | <https://ip.holderhub.net> | sso-web, the registration site | People with an authentik session (forward auth through the outpost); the site then signs them in itself with OpenID Connect, without a second prompt |
 | `https://ip.holderhub.net/outpost.goauthentik.io/` | The outpost's own sign-in callback and sign-out | Anyone: it is the way in |
 | `https://ip4.holderhub.net`, `https://ip6.holderhub.net` | sso-web's address detection, one family each | Anyone, but it answers only with a token the signed-in site issued |
-| `https://ip-api.holderhub.net` | The API: client and worker endpoints | Only clients presenting a certificate from ip-valet's client CA (Traefik refuses the TLS handshake otherwise), and then only with an API key |
-| `http://172.30.249.2:8081` on the VM | The admin API | The VM itself, so you over an SSH tunnel, with an admin key |
+| `https://ip-api.holderhub.net` | The API: client and worker endpoints | Only clients presenting a certificate from ip-valet's client CA, `ipvalet` (Traefik refuses the TLS handshake otherwise), and then only with a client or worker key |
+| `https://ip-admin.holderhub.net` | The admin API | Only clients presenting a certificate from the admin CA, `ipvalet-admin`, and then only with an admin key |
 
-The four public names are one label under `holderhub.net`, so the ingress's
+Each endpoint has its own CA, so a worker's certificate cannot even open a TLS
+session to the admin API, nor an admin certificate to the client API
+([Client certificates](#client-certificates)).
+
+The five public names are one label under `holderhub.net`, so the ingress's
 wildcard certificate covers them and they never appear one by one in
 Certificate Transparency logs. To use other names, change them in
 `compose.yml` (the routers' rules and sso-web's URLs), in authentik and in
@@ -72,8 +76,8 @@ them being undone.
 | All ports published | None. Traefik reaches each service over a network it shares with that service alone | Nothing reaches ip-valet around TLS, CrowdSec and the WAF, and nobody can forge `X-Forwarded-For` |
 | One default network | One network per pair of containers that talk, internal unless it is a service's own way out ([Networks](#networks)) | The API, the site and the outpost cannot reach one another except where they must; the API and PostgreSQL have no route out |
 | Every peer's `X-Forwarded-For` believed | Only Traefik's fixed address on the service's own network | Otherwise any other container could claim any address, and sso-web registers the address it detects |
-| Admin API on a published port | On the `admin` network's address only, which no other container joins; reached from the VM | Neither Traefik nor sso-web can reach it |
-| No dashboard, UniFi worker | Not here | The dashboard runs where you are, over the tunnel ([Administration](#administration)); the worker runs beside the firewall it manages and reaches the API over mTLS |
+| Admin API on a published port | Through Traefik at `ip-admin.holderhub.net`, with a certificate from its own CA only; listening on the API's fixed address on `edge-ipvalet-api` only | Reachable from anywhere you hold the certificate, and from nothing on the VM but Traefik: not from sso-web |
+| No dashboard, UniFi worker | Not here | The dashboard runs where you are, against the admin endpoint ([Administration](#administration)); the worker runs beside the firewall it manages and reaches the client endpoint, both over mTLS |
 | Default privileges | Read-only root filesystems, every capability dropped (PostgreSQL keeps the five its entrypoint needs to drop to its own user), `no-new-privileges`, memory and process limits, rotated logs | Least privilege, as in the ingress stack |
 
 ip-valet's images have no healthcheck command (they are distroless, with no
@@ -86,11 +90,10 @@ overwrite them with weaker ones.
 
 | Network | Members | Internal | Carries |
 | --- | --- | --- | --- |
-| `edge-ipvalet-api` | Traefik (`172.30.250.2`), API | yes | Requests to the API's client listener |
+| `edge-ipvalet-api` | Traefik (`172.30.250.2`), API (`172.30.250.3`) | yes | Requests to the API's client listener and its admin listener |
 | `edge-ipvalet-site` | Traefik (`172.30.251.2`), sso-web | yes | Requests to the site and the detection hosts |
 | `edge-ipvalet-outpost` | Traefik (`172.30.252.2`), outpost | yes | Forward-auth checks and the outpost's own pages |
 | `ip-valet_sso-api` | sso-web, API | yes | sso-web's API calls, to `http://api:8080` |
-| `ip-valet_admin` | API (`172.30.249.2`) | yes | The admin API, for the VM itself |
 | `ip-valet_sso-egress` | sso-web | no | sso-web to authentik (OpenID Connect) |
 | `ip-valet_outpost-egress` | outpost | no | The outpost to authentik (API and websocket) |
 | none | PostgreSQL | | Its socket, shared with the API through the `postgres-socket` volume |
@@ -113,10 +116,11 @@ The host bootstrap (cloud-infra) owns these; nothing here can do them:
     from this repository at a pinned commit rather than keeping a copy that can
     drift.
   - The wildcard overlay with `ACME_DNS_DOMAIN=holderhub.net`.
-  - `MTLS_CLIENT_CAS=ipvalet` and ip-valet's client CA certificate as
-    `traefik/client-ca/ipvalet.pem` (`mtls_client_cas = { ipvalet = ... }` in
-    the ingress's AWS guide). [Client certificates](#client-certificates)
-    explains the CA.
+  - `MTLS_CLIENT_CAS=ipvalet ipvalet-admin` and the two CA certificates as
+    `traefik/client-ca/ipvalet.pem` and `traefik/client-ca/ipvalet-admin.pem`
+    (`mtls_client_cas = { ipvalet = ..., ipvalet-admin = ... }` in the
+    ingress's AWS guide). [Client certificates](#client-certificates) explains
+    the CAs.
 - **doco-cd** polling this repository's `main`. It needs nothing mounted for
   this stack: `compose.yml` reads no env file, and Docker resolves the bind
   mounts on the host.
@@ -126,6 +130,7 @@ The host bootstrap (cloud-infra) owns these; nothing here can do them:
   | --- | --- |
   | `ip.holderhub.net` | A and AAAA |
   | `ip-api.holderhub.net` | A and AAAA |
+  | `ip-admin.holderhub.net` | A and AAAA |
   | `ip4.holderhub.net` | **A only** |
   | `ip6.holderhub.net` | **AAAA only** |
 
@@ -241,15 +246,15 @@ manager.
 docker exec ip-valet-api-1 ipvalet-api create-admin-key --name bootstrap --expires 90d
 ```
 
-Open a tunnel to the admin API ([Administration](#administration)), then, on
-your machine, in a second terminal:
+Then, on your machine, with your admin client certificate
+([Client certificates](#client-certificates)):
 
 ```bash
 read -rsp 'Admin key: ' ADMIN_KEY; echo
 ```
 
 ```bash
-api() { curl -sS --fail-with-body -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' "http://localhost:8081$@"; }
+api() { curl -sS --fail-with-body --cert admin.pem --key admin.key -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' "https://ip-admin.holderhub.net$@"; }
 ```
 
 The realm sso-web's rules name (`home` in `compose.yml`), a worker subscribed
@@ -313,44 +318,53 @@ shows your addresses. Point the UniFi worker at the API next
 
 ## Administration
 
-The admin API listens on the `admin` network only, at `172.30.249.2:8081`,
-which the VM reaches and nothing else does. From your machine, through SSH:
+The admin API is at `https://ip-admin.holderhub.net`, behind two locks: a
+client certificate from the admin CA, checked by Traefik before any request
+exists, and an admin key, checked by the API. Use it with `curl` (as in
+[First deploy](#first-deploy)) or from the admin dashboard, running where you
+are, with its own certificate and key. For example, with the dashboard's
+certificate, key and admin key in `~/.ipvalet/dashboard/`:
 
 ```bash
-ssh -N -L 8081:172.30.249.2:8081 admin@<ip-valet VM>
+docker run --rm -p 127.0.0.1:8090:8090 -e IPVALET_DASHBOARD_API_URL=https://ip-admin.holderhub.net -e IPVALET_DASHBOARD_API_CLIENT_CERT_FILE=/certs/client.crt -e IPVALET_DASHBOARD_API_CLIENT_KEY_FILE=/certs/client.key -e IPVALET_DASHBOARD_API_KEY_FILE=/certs/api-key -v "$HOME/.ipvalet/dashboard:/certs:ro" -v ipvalet-dashboard:/data ghcr.io/patrickh298/ip-valet-dashboard:main
 ```
 
-and use `http://localhost:8081` with an admin key, from `curl` or from the
-admin dashboard running on your machine, for example (Docker Desktop; on Linux
-use `--network host` and `http://localhost:8081` instead):
+The dashboard reloads a renewed certificate from the mounted directory without
+a restart. Give it its own admin key, with an expiry, so its changes show as
+its own in the audit log and it can be revoked alone.
 
-```bash
-docker run --rm -p 127.0.0.1:8090:8090 -e IPVALET_DASHBOARD_API_URL=http://host.docker.internal:8081 -e IPVALET_DASHBOARD_API_KEY_FILE=/run/secrets/key -v "$HOME/.ipvalet/dashboard-key:/run/secrets/key:ro" -v ipvalet-dashboard:/data ghcr.io/patrickh298/ip-valet-dashboard:main
-```
-
-Give the dashboard its own admin key, with an expiry, so its changes show as
-its own in the audit log and it can be revoked alone. Admin keys from
+**When the ingress is down:** on the VM itself, the admin listener answers at
+`http://172.30.250.3:8081` without a certificate (the VM reaches its internal
+networks; nothing outside it does). An SSH tunnel brings it to your machine:
+`ssh -N -L 8081:172.30.250.3:8081 admin@<ip-valet VM>`, then
+`http://localhost:8081`. Admin keys from
 `create-admin-key` can expire (`--expires`); the dashboard's overview lists
 keys about to.
 
 ## Client certificates
 
-Workers and clients elsewhere, such as the UniFi worker beside the firewall,
-reach the API at `https://ip-api.holderhub.net` with two locks: a client
-certificate from ip-valet's client CA, checked by Traefik before any request
-exists, and their own API key, checked by the API. A certificate cannot be
+Two CAs, one per endpoint:
+
+| CA (endpoint name) | Opens | Certificates for |
+| --- | --- | --- |
+| `ipvalet` | `https://ip-api.holderhub.net`, the client and worker API | Each worker and client elsewhere, such as the UniFi worker beside the firewall |
+| `ipvalet-admin` | `https://ip-admin.holderhub.net`, the admin API | You (for `curl`) and each dashboard |
+
+Each is a second lock in front of an API key: Traefik checks the certificate
+before any request exists, the API checks the key. A certificate cannot be
 revoked (Traefik checks no revocation lists), so keep them short-lived; a key
-can be revoked on its own, in the dashboard.
+can be revoked on its own, in the dashboard. Separate CAs mean a certificate
+copied off a worker never reaches the admin API, even with a stolen admin key.
 
-The CA and certificates are made exactly as in the ingress stack's
+The CAs and certificates are made exactly as in the ingress stack's
 [operations guide](https://github.com/PatrickH298/traefik-crowdsec/blob/main/docs/operations.md#client-certificate-mtls-endpoints),
-with the endpoint name `ipvalet`:
+once with the endpoint name `ipvalet` and once with `ipvalet-admin`:
 
-1. **The CA**, on your own machine, never on a VM: `ipvalet-ca.key` (keep it
-   offline) and `ipvalet.pem`, which goes to the ingress host
+1. **Each CA**, on your own machine, never on a VM: `<name>-ca.key` (keep it
+   offline) and `<name>.pem`, which goes to the ingress host
    (`mtls_client_cas` in cloud-infra). A certificate, not a key: public.
-2. **Per worker**: the worker makes its key and a request; you sign it for 30
-   days with the CA.
+2. **Per worker, dashboard or person**: the client makes its key and a
+   request; you sign it for 30 days with the right CA.
 3. **The worker**: `IPVALET_UNIFI_API_URL=https://ip-api.holderhub.net`,
    `IPVALET_UNIFI_API_CLIENT_CERT_FILE` and `IPVALET_UNIFI_API_CLIENT_KEY_FILE`
    pointing at the certificate and key, in a mounted directory so renewals load
@@ -365,9 +379,10 @@ Check from the worker's machine:
 curl --cert client.pem --key client.key https://ip-api.holderhub.net/healthz
 ```
 
-Without a certificate the handshake fails (`alert certificate required`); the
-ingress guide's table explains the other alerts. sso-web needs none: it calls
-the API directly over `sso-api`, inside the VM.
+Without a certificate the handshake fails (`alert certificate required`), and
+with the other endpoint's certificate too (`alert unknown ca`); the ingress
+guide's table explains the other alerts. sso-web needs none: it calls the
+client API directly over `sso-api`, inside the VM.
 
 ## State and backups
 
@@ -505,9 +520,10 @@ sso-web's client must be bound to it.
   `no-new-privileges` everywhere; PostgreSQL without a network; no network
   shared by more than two services, all internal but each service's own way
   out, none for the API; each service's trusted proxy equal to Traefik's
-  address on its network in the ingress override; the admin API on the admin
-  network only; every API router requiring the client certificate and every
-  site router going through authentik. It names the exact key that breaks a
+  address on its network in the ingress override; the admin listener on the
+  API's fixed address on Traefik's network only; every router to the API
+  requiring the client certificate of its listener's own CA, and every site
+  router going through authentik. It names the exact key that breaks a
   rule.
 - **authentik outpost version** (`ci/check-outpost-version.sh`): the outpost is
   not newer than authentik as authentik-server's `main` deploys it.
@@ -517,10 +533,11 @@ sso-web's client must be bound to it.
   configures authentik and ip-valet as in [First deploy](#first-deploy). Then
   checks: every container running, read-only, without capabilities or root;
   each network's members exactly as in [Networks](#networks); PostgreSQL with
-  no network and the API with no route out; the admin API reachable from the
-  host and not from Traefik's network; the API through Traefik with ip-valet's
-  client certificate, and refused without one or with another CA's; a worker
-  reading its desired state through it; the site redirecting to authentik
+  no network and the API with no route out; the admin API out of reach from
+  sso-web's network; the client API and the admin API through Traefik each
+  with its own CA's certificate only, refused without one, with the other's
+  or with a third CA's; ip-valet set up through the admin endpoint; a worker
+  reading its desired state through the client endpoint; the site redirecting to authentik
   without a session; the detection hosts reachable without one; a full sign-in
   through authentik, forward auth and sso-web's OpenID Connect; a registration
   reaching the API; client addresses believed from Traefik only; `pg_dump`

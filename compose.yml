@@ -10,7 +10,8 @@
 #     service, never in this repository (it is public) and no ${VAR}
 #     placeholders or .env file;
 #   - no published ports: Traefik reaches each service over a network it
-#     shares with that service alone (ingress/compose.override.yaml);
+#     shares with that service alone (ingress/compose.override.yaml), and the
+#     API, admin API included, only with a client certificate (mTLS);
 #   - one network per pair of containers that talk, and nothing else on it;
 #     PostgreSQL has no network at all;
 #   - every container has a read-only root filesystem, drops its
@@ -89,13 +90,16 @@ services:
         volume:
           nocopy: true
 
-  # The API server. Two listeners:
-  #   :8080  the client and worker API: sso-web here, and through Traefik,
-  #          with a client certificate only, workers and clients elsewhere;
-  #   :8081  the admin API: on the "admin" network only, which nothing else
-  #          joins. The VM itself reaches it at 172.30.249.2, so an SSH tunnel
-  #          from your machine does too (README.md, "Administration").
-  # No route out: every network it is on is internal.
+  # The API server. Two listeners, each public through Traefik with a client
+  # certificate from its own CA only:
+  #   :8080  the client and worker API, at ip-api.holderhub.net (CA
+  #          "ipvalet"), for workers and clients elsewhere; sso-web here
+  #          calls it directly;
+  #   :8081  the admin API, at ip-admin.holderhub.net (CA "ipvalet-admin"),
+  #          for the dashboard and you. It listens on the API's address on
+  #          edge-ipvalet-api only, so sso-web cannot reach it.
+  # A certificate from one CA opens neither the other's TLS session nor its
+  # API. No route out: every network the API is on is internal.
   api:
     image: ghcr.io/patrickh298/ip-valet-api:main@sha256:5bb375c26025a203df50b2cf1edda2af055c3eb7c238ce63a4b898889e96e313
     <<: *hardening
@@ -106,9 +110,9 @@ services:
       # Over the shared socket, without a password: nothing secret here.
       IPVALET_DATABASE_URL: postgres:///ipvalet?host=/run/postgresql&user=ipvalet&sslmode=disable
       IPVALET_LISTEN_ADDR: ":8080"
-      # The admin network's address only, so neither Traefik nor sso-web,
-      # which share other networks with the API, can reach the admin API.
-      IPVALET_ADMIN_LISTEN_ADDR: 172.30.249.2:8081
+      # Only the API's fixed address on edge-ipvalet-api, which it shares with
+      # Traefik alone: sso-web, on sso-api, cannot reach the admin API.
+      IPVALET_ADMIN_LISTEN_ADDR: 172.30.250.3:8081
       # Nothing scrapes them.
       IPVALET_METRICS_ADDR: ""
       # Believe X-Forwarded-For from Traefik's address on edge-ipvalet-api
@@ -119,10 +123,11 @@ services:
     mem_limit: 256m
     pids_limit: 256
     networks:
-      edge-ipvalet-api: {}
+      edge-ipvalet-api:
+        # Fixed, for the admin listener; outside the network's ip_range, so
+        # nothing else can take it (ingress/compose.override.yaml).
+        ipv4_address: 172.30.250.3
       sso-api: {}
-      admin:
-        ipv4_address: 172.30.249.2
     volumes:
       - type: volume
         source: postgres-socket
@@ -132,15 +137,22 @@ services:
           nocopy: true
     labels:
       traefik.enable: "true"
+      # Both routers: Traefik reaches every service of a container over the
+      # one network this names.
       traefik.docker.network: edge-ipvalet-api
+      # mTLS only, on both: Traefik refuses the TLS handshake unless the
+      # client presents a certificate from that endpoint's CA
+      # (traefik/client-ca/<name>.pem on the host). The API then still
+      # authenticates every call with its own keys, which, unlike
+      # certificates, can be revoked one by one.
       traefik.http.routers.ipvalet-api.rule: Host(`ip-api.holderhub.net`)
       traefik.http.routers.ipvalet-api.service: ipvalet-api
-      # mTLS only: Traefik refuses the TLS handshake unless the client
-      # presents a certificate from ip-valet's client CA
-      # (traefik/client-ca/ipvalet.pem on the host). The API then still
-      # authenticates every call with its own, revocable keys.
       traefik.http.routers.ipvalet-api.tls.options: mtls-ipvalet@file
       traefik.http.services.ipvalet-api.loadbalancer.server.port: "8080"
+      traefik.http.routers.ipvalet-admin.rule: Host(`ip-admin.holderhub.net`)
+      traefik.http.routers.ipvalet-admin.service: ipvalet-admin
+      traefik.http.routers.ipvalet-admin.tls.options: mtls-ipvalet-admin@file
+      traefik.http.services.ipvalet-admin.loadbalancer.server.port: "8081"
 
   # The registration site, behind authentik twice over: Traefik lets nobody
   # reach it without an authentik session (forward auth through the outpost
@@ -275,17 +287,10 @@ networks:
     external: true
   edge-ipvalet-outpost:
     external: true
-  # sso-web to the API's client listener.
+  # sso-web to the API's client listener. Never rename a deployed network's
+  # key: Compose refuses to reuse the network under another one.
   sso-api:
     internal: true
-  # The API's admin listener, for the VM itself (an SSH tunnel). No container
-  # but the API joins it. Never rename a deployed network's key: Compose
-  # refuses to reuse the network under another one.
-  admin:
-    internal: true
-    ipam:
-      config:
-        - subnet: 172.30.249.0/29
   # sso-web's way out, to authentik (OpenID Connect).
   sso-egress: {}
   # The outpost's way out, to authentik (API and websocket).

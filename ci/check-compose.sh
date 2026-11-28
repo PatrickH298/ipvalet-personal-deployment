@@ -122,13 +122,21 @@ check "each service trusts X-Forwarded-For from Traefik's address on its network
    | select(($trust | sub("/32$"; "")) != $traefik)
    | "\($svc): \($vars[$svc] // "no trusted-proxy variable known") is \($trust), Traefik is \($traefik) on \($net)"' \
   --argjson ingress_cfg "$ingress"
-check "the admin API listens on the admin network address only" \
+check "the admin API listens only on the API's fixed address on its Traefik network, not on sso-api" \
   '.services.api | (.environment.IPVALET_ADMIN_LISTEN_ADDR // "") as $listen
-   | select(($listen | split(":")[0]) != .networks.admin.ipv4_address) | "IPVALET_ADMIN_LISTEN_ADDR \($listen)"'
-check "every router to the API requires a client certificate (mtls-ipvalet@file)" \
-  '.services.api.labels | to_entries[] | select(.key | test("^traefik\\.http\\.routers\\.[^.]+\\.rule$"))
+   | (.networks["edge-ipvalet-api"].ipv4_address // "none") as $fixed
+   | select(($listen | split(":")[0]) != $fixed or $fixed == $ingress_cfg.services.traefik.networks["edge-ipvalet-api"].ipv4_address)
+   | "IPVALET_ADMIN_LISTEN_ADDR \($listen), the API on edge-ipvalet-api \($fixed)"' \
+  --argjson ingress_cfg "$ingress"
+# Each API listener has its own client CA: the client API (8080) ip-valet's,
+# the admin API (8081) the admin one. A router to any other port fails.
+check "every router to the API requires the client certificate of its listener (8080: mtls-ipvalet, 8081: mtls-ipvalet-admin)" \
+  '{"8080": "mtls-ipvalet@file", "8081": "mtls-ipvalet-admin@file"} as $want
+   | $labels | to_entries[] | select(.key | test("^traefik\\.http\\.routers\\.[^.]+\\.rule$"))
    | (.key | split(".")[3]) as $r
-   | select($labels["traefik.http.routers.\($r).tls.options"] != "mtls-ipvalet@file") | $r' \
+   | ($labels["traefik.http.services.\($labels["traefik.http.routers.\($r).service"] // "-").loadbalancer.server.port"] // "none") as $port
+   | select($labels["traefik.http.routers.\($r).tls.options"] != ($want[$port] // "a listener with a client CA"))
+   | "\($r): port \($port), tls.options \($labels["traefik.http.routers.\($r).tls.options"] // "none")"' \
   --argjson labels "$(jq '.services.api.labels' <<<"$config")"
 check "every router to the site goes through authentik (ipvalet-authentik@docker)" \
   '.services["sso-web"].environment.IPVALET_SSO_PUBLIC_URL | sub("^https://"; "") as $site
