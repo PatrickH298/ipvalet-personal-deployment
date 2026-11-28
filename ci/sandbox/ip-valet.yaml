@@ -1,0 +1,8 @@
+# Sandboxes only (SMOKE_SANDBOX=true in ci/smoke-test.sh), never CI: the
+# outpost listens on [::] by default, which a kernel without IPv6 refuses.
+services:
+  authentik-outpost:
+    environment:
+      AUTHENTIK_LISTEN__HTTP: 0.0.0.0:9000
+      AUTHENTIK_LISTEN__HTTPS: 0.0.0.0:9443
+      AUTHENTIK_LISTEN__METRICS: 0.0.0.0:9300

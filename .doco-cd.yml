@@ -1,0 +1,10 @@
+# doco-cd deployment settings: https://doco.cd/latest/Deploy-Settings/
+# The branch comes from doco-cd's poll configuration on the host (main).
+name: ip-valet
+# Only this file: ingress/compose.override.yaml belongs to the ingress stack,
+# and ci/ to CI.
+compose_files:
+  - compose.yml
+# PostgreSQL initialises an empty data directory on the first start, and the
+# API applies its migrations: well within this on a small VM.
+timeout: 5m

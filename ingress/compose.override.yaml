@@ -1,0 +1,59 @@
+# The ingress stack's compose.override.yaml on the ip-valet VM: the networks
+# Traefik shares with ip-valet's services, one per service.
+#
+# Not deployed from here. The ingress stack (PatrickH298/traefik-crowdsec)
+# loads it as its host's own override, beside compose.yaml and its overlays
+# (docs/operations.md there, "Host-specific networks"); cloud-infra puts it in
+# place. It lives in this repository because compose.yml depends on it: the
+# network names, and Traefik's address on each, which the service on it trusts
+# for X-Forwarded-For. CI checks the two files agree.
+#
+# Why not the shared "edge" network: everything on edge can reach everything
+# else there. On these, each service sees Traefik and nothing else, so the API,
+# the site and the outpost cannot reach one another through the ingress.
+#
+# Each network:
+#  - internal: it only carries Traefik's requests to the service;
+#  - its own subnet, with Traefik at .2, outside the ip_range the service
+#    gets its address from, so nothing can take Traefik's address first;
+#  - no IPv6: clients' addresses arrive on edge, and Traefik passes them on
+#    in X-Forwarded-For.
+# Never rename a network once deployed: Compose refuses to reuse a network
+# under another key, and compose.yml names them.
+
+services:
+  traefik:
+    networks:
+      edge-ipvalet-api:
+        ipv4_address: 172.30.250.2
+      edge-ipvalet-site:
+        ipv4_address: 172.30.251.2
+      edge-ipvalet-outpost:
+        ipv4_address: 172.30.252.2
+
+networks:
+  # Traefik to the API's client listener (mTLS router).
+  edge-ipvalet-api:
+    name: edge-ipvalet-api
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.250.0/24
+          ip_range: 172.30.250.128/25
+  # Traefik to sso-web: the site and the address-detection hosts.
+  edge-ipvalet-site:
+    name: edge-ipvalet-site
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.251.0/24
+          ip_range: 172.30.251.128/25
+  # Traefik to the authentik outpost: forward-auth checks and the outpost's
+  # own pages.
+  edge-ipvalet-outpost:
+    name: edge-ipvalet-outpost
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.252.0/24
+          ip_range: 172.30.252.128/25

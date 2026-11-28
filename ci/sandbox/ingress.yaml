@@ -1,0 +1,31 @@
+# Sandboxes only (SMOKE_SANDBOX=true in ci/smoke-test.sh), never CI: the
+# ingress stack without CrowdSec, for machines that cannot download its hub,
+# and without IPv6, for kernels without it. Everything else is as on the VM.
+services:
+  crowdsec:
+    profiles: [sandbox-disabled]
+  socket-proxy-crowdsec:
+    profiles: [sandbox-disabled]
+  traefik:
+    depends_on: !override
+      volume-init:
+        condition: service_completed_successfully
+      socket-proxy-traefik:
+        condition: service_healthy
+    environment:
+      TRAEFIK_ENTRYPOINTS_WEB_HTTP_MIDDLEWARES: !reset null
+      TRAEFIK_ENTRYPOINTS_WEBSECURE_HTTP_MIDDLEWARES: edge@file
+      TRAEFIK_EXPERIMENTAL_PLUGINS_CROWDSEC_MODULENAME: !reset null
+      TRAEFIK_EXPERIMENTAL_PLUGINS_CROWDSEC_VERSION: !reset null
+    networks:
+      edge:
+        ipv4_address: 172.30.255.2
+        ipv6_address: !reset null
+        gw_priority: 1
+networks:
+  edge:
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.30.255.0/24
+          ip_range: 172.30.255.128/25

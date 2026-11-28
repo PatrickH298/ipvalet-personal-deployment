@@ -1,0 +1,27 @@
+# CI only, merged over compose.yml by ci/smoke-test.sh: the one difference
+# from the VM. There, sso-web and the outpost reach auth.holderhub.net over
+# the internet, on the authentik VM. Here authentik runs on the same machine,
+# behind the same ingress, with a test certificate: they reach it through the
+# machine's published port 443 and trust the test CA.
+services:
+  sso-web:
+    extra_hosts:
+      - auth.holderhub.net:host-gateway
+    environment:
+      SSL_CERT_FILE: /smoke-ca/ca.pem
+    volumes:
+      - type: bind
+        source: ${SMOKE_CA_DIR:?set by ci/smoke-test.sh}
+        target: /smoke-ca
+        read_only: true
+
+  authentik-outpost:
+    extra_hosts:
+      - auth.holderhub.net:host-gateway
+    environment:
+      SSL_CERT_FILE: /smoke-ca/ca.pem
+    volumes:
+      - type: bind
+        source: ${SMOKE_CA_DIR:?set by ci/smoke-test.sh}
+        target: /smoke-ca
+        read_only: true
