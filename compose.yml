@@ -7,18 +7,17 @@
 #   - images pinned as tag@digest, updated by Renovate;
 #   - state bind-mounted under /srv (the data disk);
 #   - secrets only as files under /srv/secrets/ip-valet, one directory per
-#     service, never in this repository (it is public) and no ${VAR}
-#     placeholders or .env file;
+#     service, and sso-web's rules in /srv/ip-valet/sso-web.env: never in this
+#     repository (it is public), no ${VAR} placeholders and no .env file;
 #   - no published ports: Traefik reaches each service over a network it
 #     shares with that service alone (ingress/compose.override.yaml), and the
 #     API, admin API included, only with a client certificate (mTLS);
 #   - one network per pair of containers that talk, and nothing else on it;
-#     PostgreSQL has no network at all;
 #   - every container has a read-only root filesystem, drops its
 #     capabilities and runs without root (PostgreSQL's entrypoint aside).
 #
-# Host names, Traefik's addresses and the realm and group names in sso-web's
-# rules are the only host-specific values, and none of them is secret.
+# Host names and Traefik's addresses are the only host-specific values here,
+# and neither is secret.
 
 name: ip-valet
 
@@ -37,33 +36,21 @@ x-hardening: &hardening
   logging: *logging
 
 services:
-  # The database. No network at all (network_mode: none): the API connects
-  # over PostgreSQL's Unix socket, in a directory only these two containers
-  # share (the postgres-socket volume), where the image allows the local
-  # connection without a password. Nothing can reach it over TCP.
+  # The database, on the "db" network with the API alone: nothing else can
+  # reach it, and it has no route out.
   postgres:
     image: docker.io/library/postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
     <<: *hardening
-    network_mode: none
-    # The image insists on a superuser password when it initialises an empty
-    # data directory, and reads it then only. Nothing uses it: the API and the
-    # backups connect over the socket. So it is a fresh random value on every
-    # start, never stored or known, and no secret has to be kept for it.
-    # listen_addresses empty: no TCP listener at all, the socket only.
-    entrypoint:
-      - /bin/sh
-      - -euc
-      - |
-        POSTGRES_PASSWORD=$$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-        export POSTGRES_PASSWORD
-        exec docker-entrypoint.sh postgres -c listen_addresses=
-    # The image's entrypoint starts as root, takes ownership of the data and
-    # socket directories and drops to the postgres user (uid 70): these
-    # capabilities only.
+    # The image's entrypoint starts as root, takes ownership of the data
+    # directory and drops to the postgres user (uid 70): these capabilities
+    # only.
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
     environment:
       POSTGRES_DB: ipvalet
       POSTGRES_USER: ipvalet
+      # Set when the data directory is initialised; the API's database-url
+      # holds the same password (README.md, "Secrets").
+      POSTGRES_PASSWORD_FILE: /run/secrets/password
     healthcheck:
       test: ["CMD", "pg_isready", "--dbname", "ipvalet", "--username", "ipvalet"]
       interval: 30s
@@ -74,7 +61,10 @@ services:
     stop_grace_period: 60s
     mem_limit: 256m
     pids_limit: 128
+    networks:
+      db: {}
     tmpfs:
+      - /var/run/postgresql:size=1m,uid=70,gid=70,mode=3775,noexec,nosuid,nodev
       - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
     volumes:
       # The raw data directory (PostgreSQL 18 keeps it in 18/docker below
@@ -84,22 +74,24 @@ services:
         target: /var/lib/postgresql
         bind:
           create_host_path: true
-      - type: volume
-        source: postgres-socket
-        target: /var/run/postgresql
-        volume:
-          nocopy: true
+      # password, readable by uid 70 (README.md). create_host_path: false, so
+      # Docker never creates a secrets directory with the wrong owner: until
+      # it exists, the service is not created.
+      - type: bind
+        source: /srv/secrets/ip-valet/postgres
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
 
-  # The API server. Two listeners, each public through Traefik with a client
-  # certificate from its own CA only:
-  #   :8080  the client and worker API, at ip-api.holderhub.net (CA
-  #          "ipvalet"), for workers and clients elsewhere; sso-web here
-  #          calls it directly;
-  #   :8081  the admin API, at ip-admin.holderhub.net (CA "ipvalet-admin"),
-  #          for the dashboard and you. It listens on the API's address on
-  #          edge-ipvalet-api only, so sso-web cannot reach it.
-  # A certificate from one CA opens neither the other's TLS session nor its
-  # API. No route out: every network the API is on is internal.
+  # The API server, at ipvalet-api.holderhub.net through Traefik, with a client
+  # certificate from ip-valet's CA only. Two listeners:
+  #   :8080  the client and worker API: everything but /v1/admin/, for workers
+  #          and clients elsewhere; sso-web here calls it directly;
+  #   :8081  the admin API: /v1/admin/, for the dashboard and you. It listens
+  #          on the API's address on edge-ipvalet-api only, so sso-web cannot
+  #          reach it.
+  # No route out: every network it is on is internal.
   api:
     image: ghcr.io/patrickh298/ip-valet-api:main@sha256:5bb375c26025a203df50b2cf1edda2af055c3eb7c238ce63a4b898889e96e313
     <<: *hardening
@@ -107,8 +99,9 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      # Over the shared socket, without a password: nothing secret here.
-      IPVALET_DATABASE_URL: postgres:///ipvalet?host=/run/postgresql&user=ipvalet&sslmode=disable
+      # postgres://ipvalet:<password>@postgres:5432/ipvalet?sslmode=disable,
+      # over the db network.
+      IPVALET_DATABASE_URL_FILE: /run/secrets/database-url
       IPVALET_LISTEN_ADDR: ":8080"
       # Only the API's fixed address on edge-ipvalet-api, which it shares with
       # Traefik alone: sso-web, on sso-api, cannot reach the admin API.
@@ -128,30 +121,33 @@ services:
         # nothing else can take it (ingress/compose.override.yaml).
         ipv4_address: 172.30.250.3
       sso-api: {}
+      db: {}
     volumes:
-      - type: volume
-        source: postgres-socket
-        target: /run/postgresql
+      # database-url, readable by uid 65532 (README.md).
+      - type: bind
+        source: /srv/secrets/ip-valet/api
+        target: /run/secrets
         read_only: true
-        volume:
-          nocopy: true
+        bind:
+          create_host_path: false
     labels:
       traefik.enable: "true"
       # Both routers: Traefik reaches every service of a container over the
       # one network this names.
       traefik.docker.network: edge-ipvalet-api
       # mTLS only, on both: Traefik refuses the TLS handshake unless the
-      # client presents a certificate from that endpoint's CA
-      # (traefik/client-ca/<name>.pem on the host). The API then still
+      # client presents a certificate from ip-valet's client CA
+      # (traefik/client-ca/ipvalet.pem on the host). The API then still
       # authenticates every call with its own keys, which, unlike
       # certificates, can be revoked one by one.
-      traefik.http.routers.ipvalet-api.rule: Host(`ip-api.holderhub.net`)
+      traefik.http.routers.ipvalet-api.rule: Host(`ipvalet-api.holderhub.net`)
       traefik.http.routers.ipvalet-api.service: ipvalet-api
       traefik.http.routers.ipvalet-api.tls.options: mtls-ipvalet@file
       traefik.http.services.ipvalet-api.loadbalancer.server.port: "8080"
-      traefik.http.routers.ipvalet-admin.rule: Host(`ip-admin.holderhub.net`)
+      # The longer rule wins over the router above for /v1/admin/.
+      traefik.http.routers.ipvalet-admin.rule: Host(`ipvalet-api.holderhub.net`) && PathPrefix(`/v1/admin/`)
       traefik.http.routers.ipvalet-admin.service: ipvalet-admin
-      traefik.http.routers.ipvalet-admin.tls.options: mtls-ipvalet-admin@file
+      traefik.http.routers.ipvalet-admin.tls.options: mtls-ipvalet@file
       traefik.http.services.ipvalet-admin.loadbalancer.server.port: "8081"
 
   # The registration site, behind authentik twice over: Traefik lets nobody
@@ -163,8 +159,16 @@ services:
   sso-web:
     image: ghcr.io/patrickh298/ip-valet-sso-web:main@sha256:b390cbd06d508fc506ec24d4dc6a90279c7f47b6926cb7342f64f35858b12897
     <<: *hardening
+    # Who may register what: the rules (IPVALET_SSO_RULE_*), on the data disk,
+    # so they stay out of this public repository and survive a rebuild of the
+    # VM (README.md, "Rules"). Compose reads the file where it runs: doco-cd
+    # needs it mounted at the same path. Settings under environment below win
+    # over the file's.
+    env_file:
+      - path: /srv/ip-valet/sso-web.env
+        required: true
     environment:
-      IPVALET_SSO_PUBLIC_URL: https://ip.holderhub.net
+      IPVALET_SSO_PUBLIC_URL: https://bytebandit.holderhub.net
       # Directly, over the sso-api network: no certificate needed, and nothing
       # leaves the VM.
       IPVALET_SSO_API_URL: http://api:8080
@@ -184,16 +188,11 @@ services:
       # and nothing else (ingress/compose.override.yaml).
       IPVALET_SSO_TRUSTED_PROXIES: 172.30.251.2
       IPVALET_SSO_SECURE_COOKIES: "true"
-      # Address detection for the other family: ip4 has an A record only, ip6
-      # an AAAA record only, both served by this second listener.
+      # Address detection for the other family: ipv4-detect has an A record
+      # only, ipv6-detect an AAAA record only, both served by this listener.
       IPVALET_SSO_DETECT_LISTEN_ADDR: ":8092"
-      IPVALET_SSO_DETECT_V4_URL: https://ip4.holderhub.net/detect
-      IPVALET_SSO_DETECT_V6_URL: https://ip6.holderhub.net/detect
-      # Who may register what. Group names are authentik's, exactly; the realm
-      # must exist in ip-valet, with a worker subscribed to it, and the client
-      # whose key sso-web uses must be bound to it (README.md, "First deploy").
-      IPVALET_SSO_RULE_USERS: group=ip-valet-users realm=home max_ttl=12h
-      IPVALET_SSO_RULE_ADMINS: group=ip-valet-admins realm=home max_ttl=30d ttl=7d manual=yes
+      IPVALET_SSO_DETECT_V4_URL: https://ipv4-detect.holderhub.net/detect
+      IPVALET_SSO_DETECT_V6_URL: https://ipv6-detect.holderhub.net/detect
     stop_grace_period: 20s
     mem_limit: 128m
     pids_limit: 128
@@ -203,8 +202,6 @@ services:
       sso-egress: {}
     volumes:
       # api-key and oidc-client-secret, readable by uid 65532 (README.md).
-      # create_host_path: false, so Docker never creates it with the wrong
-      # owner: until it exists, this service is not created.
       - type: bind
         source: /srv/secrets/ip-valet/sso-web
         target: /run/secrets
@@ -214,13 +211,13 @@ services:
     labels:
       traefik.enable: "true"
       traefik.docker.network: edge-ipvalet-site
-      traefik.http.routers.ipvalet-site.rule: Host(`ip.holderhub.net`)
+      traefik.http.routers.ipvalet-site.rule: Host(`bytebandit.holderhub.net`)
       traefik.http.routers.ipvalet-site.service: ipvalet-site
       # Defined on the outpost below. Should the outpost be gone, the router
       # fails instead of serving the site without authentication.
       traefik.http.routers.ipvalet-site.middlewares: ipvalet-authentik@docker
       traefik.http.services.ipvalet-site.loadbalancer.server.port: "8091"
-      traefik.http.routers.ipvalet-detect.rule: Host(`ip4.holderhub.net`) || Host(`ip6.holderhub.net`)
+      traefik.http.routers.ipvalet-detect.rule: Host(`ipv4-detect.holderhub.net`) || Host(`ipv6-detect.holderhub.net`)
       traefik.http.routers.ipvalet-detect.service: ipvalet-detect
       traefik.http.services.ipvalet-detect.loadbalancer.server.port: "8092"
       # sso-web sets its own CSP, frame and referrer policies, so it does not
@@ -267,7 +264,7 @@ services:
       traefik.docker.network: edge-ipvalet-outpost
       # The outpost's own pages (sign-in callback, sign-out) on the site's
       # host. The longer rule wins over the site's router.
-      traefik.http.routers.ipvalet-outpost.rule: Host(`ip.holderhub.net`) && PathPrefix(`/outpost.goauthentik.io/`)
+      traefik.http.routers.ipvalet-outpost.rule: Host(`bytebandit.holderhub.net`) && PathPrefix(`/outpost.goauthentik.io/`)
       traefik.http.routers.ipvalet-outpost.service: ipvalet-outpost
       traefik.http.services.ipvalet-outpost.loadbalancer.server.port: "9000"
       # The forward-auth middleware the site's router uses. Safe only because
@@ -287,21 +284,14 @@ networks:
     external: true
   edge-ipvalet-outpost:
     external: true
-  # sso-web to the API's client listener. Never rename a deployed network's
-  # key: Compose refuses to reuse the network under another one.
+  # The API to PostgreSQL. Never rename a deployed network's key: Compose
+  # refuses to reuse the network under another one.
+  db:
+    internal: true
+  # sso-web to the API's client listener.
   sso-api:
     internal: true
   # sso-web's way out, to authentik (OpenID Connect).
   sso-egress: {}
   # The outpost's way out, to authentik (API and websocket).
   outpost-egress: {}
-
-volumes:
-  # PostgreSQL's socket directory, shared with the API. In memory: holds no
-  # state, only the socket.
-  postgres-socket:
-    driver: local
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
-      o: size=1m,uid=70,gid=70,mode=0775,noexec,nosuid,nodev

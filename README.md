@@ -12,17 +12,18 @@ authentik itself runs on its own VM
 This repository is the deployed state. doco-cd on the VM polls `main` and
 applies `compose.yml`; Renovate opens a pull request for every image update;
 merging deploys it. The repository is **public**: it holds no secrets, and
-must never hold one.
+must never hold one. Who may register what (sso-web's rules) lives on the VM's
+data disk too ([Rules](#rules-srvip-valetsso-webenv)).
 
 ```
                        ┌──"edge-ipvalet-site"────► sso-web :8091 (site), :8092 (detection) ──"sso-egress"──► auth.holderhub.net
  internet ──► Traefik ─┤                             │
   + CrowdSec           │                          "sso-api"
   (ingress stack)      │                             ▼
-                       ├──"edge-ipvalet-api"─────► API :8080  client API ◄── workers, clients (CA "ipvalet")
-                       │   mTLS only                 │  :8081  admin API  ◄── dashboard, you (CA "ipvalet-admin")
+                       ├──"edge-ipvalet-api"─────► API :8080  client API ◄── workers, clients
+                       │   mTLS only (CA ipvalet)    │  :8081  admin API (/v1/admin/) ◄── dashboard, you
                        │                             │
-                       │                       Unix socket (no network)
+                       │                           "db"
                        │                             ▼
                        │                         PostgreSQL
                        │
@@ -33,21 +34,16 @@ must never hold one.
 
 | URL | Serves | Who gets in |
 | --- | --- | --- |
-| <https://ip.holderhub.net> | sso-web, the registration site | People with an authentik session (forward auth through the outpost); the site then signs them in itself with OpenID Connect, without a second prompt |
-| `https://ip.holderhub.net/outpost.goauthentik.io/` | The outpost's own sign-in callback and sign-out | Anyone: it is the way in |
-| `https://ip4.holderhub.net`, `https://ip6.holderhub.net` | sso-web's address detection, one family each | Anyone, but it answers only with a token the signed-in site issued |
-| `https://ip-api.holderhub.net` | The API: client and worker endpoints | Only clients presenting a certificate from ip-valet's client CA, `ipvalet` (Traefik refuses the TLS handshake otherwise), and then only with a client or worker key |
-| `https://ip-admin.holderhub.net` | The admin API | Only clients presenting a certificate from the admin CA, `ipvalet-admin`, and then only with an admin key |
+| <https://bytebandit.holderhub.net> | sso-web, the registration site | People with an authentik session (forward auth through the outpost); the site then signs them in itself with OpenID Connect, without a second prompt |
+| `https://bytebandit.holderhub.net/outpost.goauthentik.io/` | The outpost's own sign-in callback and sign-out | Anyone: it is the way in |
+| `https://ipv4-detect.holderhub.net`, `https://ipv6-detect.holderhub.net` | sso-web's address detection, one family each | Anyone, but it answers only with a token the signed-in site issued |
+| `https://ipvalet-api.holderhub.net` | The API: the client and worker API, and under `/v1/admin/` the admin API | Only clients presenting a certificate from ip-valet's client CA (Traefik refuses the TLS handshake otherwise), and then only with a key of the right kind: client or worker keys for the client API, admin keys for the admin API |
 
-Each endpoint has its own CA, so a worker's certificate cannot even open a TLS
-session to the admin API, nor an admin certificate to the client API
-([Client certificates](#client-certificates)).
-
-The five public names are one label under `holderhub.net`, so the ingress's
-wildcard certificate covers them and they never appear one by one in
-Certificate Transparency logs. To use other names, change them in
-`compose.yml` (the routers' rules and sso-web's URLs), in authentik and in
-DNS; the CI checks read them from `compose.yml`.
+The four names are one label under `holderhub.net`, so the ingress's wildcard
+certificate covers them and they never appear one by one in Certificate
+Transparency logs. To use other names, change them in `compose.yml` (the
+routers' rules and sso-web's URLs), in authentik and in DNS; the CI checks read
+them from `compose.yml`.
 
 ## Layout
 
@@ -71,13 +67,14 @@ them being undone.
 | --- | --- | --- |
 | `:main` image tags | Tag and digest, updated by Renovate | Reproducible, reviewable updates; merging is deploying |
 | Named volumes | PostgreSQL's data bind-mounted at `/srv/ip-valet/postgres` on the data disk | Survives a VM rebuild. Nothing else holds state. |
-| Secrets in the file or in `./secrets` | Files under `/srv/secrets/ip-valet/<service>/`, one directory per service, read through ip-valet's `*_FILE` variables and authentik's `file://` | Public repository; the only secret store is the host. Each container sees its own secrets and no others. No `.env`, no `${VAR}`. |
-| A database password, twice | None to keep. PostgreSQL has no network at all (`network_mode: none`) and no TCP listener; the API connects over its Unix socket, in an in-memory volume only the two share, where the image allows a local connection without a password. The superuser password the image demands is random on every start and never stored. | Nothing can reach the database over a network, and there is no password to leak, rotate or lose |
+| Secrets in the file or in `./secrets` | Files under `/srv/secrets/ip-valet/<service>/`, one directory per service, read through ip-valet's `*_FILE` variables, PostgreSQL's `POSTGRES_PASSWORD_FILE` and authentik's `file://` | Public repository; the only secret store is the host. Each container sees its own secrets and no others. No `.env`, no `${VAR}`. |
+| sso-web's rules in the file | In `/srv/ip-valet/sso-web.env` on the data disk, read through `env_file` | Who may register what stays out of the public repository, and survives a rebuild of the VM ([Rules](#rules-srvip-valetsso-webenv)) |
+| One network for everything | PostgreSQL on the internal `db` network, which only the API shares, with a password | Nothing else can reach the database, and it has no route out |
 | All ports published | None. Traefik reaches each service over a network it shares with that service alone | Nothing reaches ip-valet around TLS, CrowdSec and the WAF, and nobody can forge `X-Forwarded-For` |
-| One default network | One network per pair of containers that talk, internal unless it is a service's own way out ([Networks](#networks)) | The API, the site and the outpost cannot reach one another except where they must; the API and PostgreSQL have no route out |
+| One default network | One network per pair of containers that talk, internal unless it is a service's own way out ([Networks](#networks)) | The API, the site, the outpost and the database cannot reach one another except where they must; the API and PostgreSQL have no route out |
 | Every peer's `X-Forwarded-For` believed | Only Traefik's fixed address on the service's own network | Otherwise any other container could claim any address, and sso-web registers the address it detects |
-| Admin API on a published port | Through Traefik at `ip-admin.holderhub.net`, with a certificate from its own CA only; listening on the API's fixed address on `edge-ipvalet-api` only | Reachable from anywhere you hold the certificate, and from nothing on the VM but Traefik: not from sso-web |
-| No dashboard, UniFi worker | Not here | The dashboard runs where you are, against the admin endpoint ([Administration](#administration)); the worker runs beside the firewall it manages and reaches the client endpoint, both over mTLS |
+| Admin API on a published port | Through Traefik at `https://ipvalet-api.holderhub.net/v1/admin/`, with a client certificate only, like the rest of the API; the admin listener is on the API's fixed address on `edge-ipvalet-api` only | Reachable from anywhere you hold a certificate and an admin key, and from nothing on the VM but Traefik: not from sso-web |
+| No dashboard, UniFi worker | Not here | The dashboard runs where you are ([Administration](#administration)); the worker runs beside the firewall it manages; both reach the API over mTLS |
 | Default privileges | Read-only root filesystems, every capability dropped (PostgreSQL keeps the five its entrypoint needs to drop to its own user), `no-new-privileges`, memory and process limits, rotated logs | Least privilege, as in the ingress stack |
 
 ip-valet's images have no healthcheck command (they are distroless, with no
@@ -93,10 +90,10 @@ overwrite them with weaker ones.
 | `edge-ipvalet-api` | Traefik (`172.30.250.2`), API (`172.30.250.3`) | yes | Requests to the API's client listener and its admin listener |
 | `edge-ipvalet-site` | Traefik (`172.30.251.2`), sso-web | yes | Requests to the site and the detection hosts |
 | `edge-ipvalet-outpost` | Traefik (`172.30.252.2`), outpost | yes | Forward-auth checks and the outpost's own pages |
+| `ip-valet_db` | API, PostgreSQL | yes | The API's database connection, to `postgres:5432` |
 | `ip-valet_sso-api` | sso-web, API | yes | sso-web's API calls, to `http://api:8080` |
 | `ip-valet_sso-egress` | sso-web | no | sso-web to authentik (OpenID Connect) |
 | `ip-valet_outpost-egress` | outpost | no | The outpost to authentik (API and websocket) |
-| none | PostgreSQL | | Its socket, shared with the API through the `postgres-socket` volume |
 
 The three `edge-ipvalet-*` networks belong to the ingress stack, which creates
 them from `ingress/compose.override.yaml`. No ip-valet container is on the
@@ -107,7 +104,8 @@ shared `edge` network.
 The host bootstrap (cloud-infra) owns these; nothing here can do them:
 
 - **`/srv` mounted from the data disk** before Docker starts. PostgreSQL's
-  data and the secrets live there, and the disk outlives VM rebuilds.
+  data, the secrets and sso-web's rules live there, and the disk outlives VM
+  rebuilds.
 - **The ingress stack running first**, with:
   - `ingress/compose.override.yaml` from this repository as its
     `compose.override.yaml`, and listed last in its `COMPOSE_FILE`
@@ -116,28 +114,30 @@ The host bootstrap (cloud-infra) owns these; nothing here can do them:
     from this repository at a pinned commit rather than keeping a copy that can
     drift.
   - The wildcard overlay with `ACME_DNS_DOMAIN=holderhub.net`.
-  - `MTLS_CLIENT_CAS=ipvalet ipvalet-admin` and the two CA certificates as
-    `traefik/client-ca/ipvalet.pem` and `traefik/client-ca/ipvalet-admin.pem`
-    (`mtls_client_cas = { ipvalet = ..., ipvalet-admin = ... }` in the
-    ingress's AWS guide). [Client certificates](#client-certificates) explains
-    the CAs.
-- **doco-cd** polling this repository's `main`. It needs nothing mounted for
-  this stack: `compose.yml` reads no env file, and Docker resolves the bind
-  mounts on the host.
+  - `MTLS_CLIENT_CAS=ipvalet` and ip-valet's client CA certificate as
+    `traefik/client-ca/ipvalet.pem` (`mtls_client_cas = { ipvalet = ... }` in
+    the ingress's AWS guide). [Client certificates](#client-certificates)
+    explains the CA.
+- **doco-cd** polling this repository's `main`, with
+  **`/srv/ip-valet/sso-web.env` mounted read-only at the same path** in the
+  doco-cd container. Compose reads `env_file` where it runs, which is inside
+  doco-cd (the same as `/srv/secrets/authentik.env` on the authentik VM); the
+  bind mounts, by contrast, are resolved by Docker on the host and need
+  nothing. Until the file exists, Compose refuses to deploy the stack.
 - **DNS** (Terraform in cloud-infra, Cloudflare, grey cloud):
 
   | Name | Records |
   | --- | --- |
-  | `ip.holderhub.net` | A and AAAA |
-  | `ip-api.holderhub.net` | A and AAAA |
-  | `ip-admin.holderhub.net` | A and AAAA |
-  | `ip4.holderhub.net` | **A only** |
-  | `ip6.holderhub.net` | **AAAA only** |
+  | `bytebandit.holderhub.net` | A and AAAA |
+  | `ipvalet-api.holderhub.net` | A and AAAA |
+  | `ipv4-detect.holderhub.net` | **A only** |
+  | `ipv6-detect.holderhub.net` | **AAAA only** |
 
   The detection hosts work only with exactly one family each: that is how the
   site finds the address of the family the browser did not use. The VM must
   answer on IPv6.
-- **Docker 28+ and Compose 2.30+** (`start_interval`, `create_host_path`).
+- **Docker 28+ and Compose 2.30+** (`start_interval`, `env_file` with
+  `required`, `create_host_path`).
 
 Docker publishes no port for this stack, so the Lightsail firewall needs
 nothing beyond the ingress's 80 and 443.
@@ -150,18 +150,69 @@ service alone, owned by the user that service runs as:
 
 | File | Owner | What it is | Where it comes from |
 | --- | --- | --- | --- |
-| `sso-web/api-key` | 65532 | sso-web's ip-valet client key | ip-valet's admin API ([First deploy](#first-deploy), step 4) |
+| `postgres/password` | 70 | The database password | Generated once ([First deploy](#first-deploy), step 2) |
+| `api/database-url` | 65532 | `postgres://ipvalet:<the same password>@postgres:5432/ipvalet?sslmode=disable` | Generated with it |
+| `sso-web/api-key` | 65532 | sso-web's ip-valet client key | ip-valet's admin API (step 4) |
 | `sso-web/oidc-client-secret` | 65532 | The client secret of authentik's OAuth2 provider for ip-valet | authentik (step 1) |
 | `outpost/token` | 1000 | The outpost's token | authentik (step 1) |
 
-There is no database password ([Design](#design)). Directories are mode 0500
-and files 0400. Docker never creates them (`create_host_path: false`): until a
-service's directory exists, Compose does not create that service, and doco-cd
-retries on its next poll.
+Directories are mode 0500 and files 0400. Docker never creates them
+(`create_host_path: false`): until a service's directory exists, Compose does
+not create that service, and doco-cd retries on its next poll.
 
-Each value can be issued again where it came from, so a lost file costs a few
-clicks; keeping copies in your password manager saves them on a restore.
-Values must end with at most one newline.
+**The database password** is set when PostgreSQL initialises an empty
+`/srv/ip-valet/postgres`, and only then. Never replace `postgres/password`
+while that directory exists without changing the role's password too
+([Day to day](#day-to-day)); a restore into a fresh PostgreSQL can use a new
+pair. The connection stays on the internal `db` network, so it is not
+encrypted (`sslmode=disable`).
+
+Each of the other values can be issued again where it came from, so a lost
+file costs a few clicks. Keep copies of all of them in your password manager:
+Borg holds the database but not these files. Values must end with at most one
+newline.
+
+## Rules: `/srv/ip-valet/sso-web.env`
+
+Who may register what: sso-web's rules (`IPVALET_SSO_RULE_<NAME>`), mapping
+authentik users and groups to ip-valet realms, lifetimes and manual entry.
+ip-valet's
+[sso-web README](https://github.com/PatrickH298/ip-valet/blob/main/clients/sso-web/README.md#rules)
+explains them. They live in this file on the data disk, not in this public
+repository, so they survive a rebuild of the VM, and Borg backs them up with
+the rest of `/srv/ip-valet`.
+
+One rule per line, each value in single quotes (literal: no `$` expansion, and
+inner double quotes kept):
+
+```bash
+sudo install -d -m 0755 /srv/ip-valet && sudo install -m 0600 /dev/stdin /srv/ip-valet/sso-web.env <<'EOF'
+IPVALET_SSO_RULE_USERS='group=ip-valet-users realm=home max_ttl=12h'
+IPVALET_SSO_RULE_ADMINS='group=ip-valet-admins realm=home max_ttl=30d ttl=7d manual=yes'
+EOF
+```
+
+Group names are authentik's, compared exactly. Each realm a rule names must
+exist in ip-valet, with a worker subscribed to it, and sso-web's client must be
+bound to it. The file may also hold other optional sso-web settings you would
+rather keep off GitHub, such as `IPVALET_SSO_MESSAGE` or
+`IPVALET_SSO_TIMEZONE`; the settings `compose.yml` sets always win over the
+file's.
+
+**Changing the rules:** edit the file (`sudoedit /srv/ip-valet/sso-web.env`),
+then recreate sso-web so it reads them. doco-cd does not notice, since nothing
+in the repository changed, and `docker restart` keeps the old values:
+
+```bash
+curl -fsSLo /tmp/ip-valet-compose.yml https://raw.githubusercontent.com/PatrickH298/ipvalet-personal-deployment/main/compose.yml
+```
+
+```bash
+docker compose -f /tmp/ip-valet-compose.yml up -d sso-web && docker exec ip-valet-sso-web-1 ipvalet-sso-web check
+```
+
+The same project name as doco-cd's (`ip-valet`), so doco-cd keeps managing
+the container.
 
 ## First deploy
 
@@ -170,9 +221,8 @@ Values must end with at most one newline.
 In authentik's admin interface at <https://auth.holderhub.net/if/admin/>. The
 smoke test does the same through authentik's API, so these steps are tested.
 
-1. **Groups** (Directory → Groups): those sso-web's rules name in
-   `compose.yml`, `ip-valet-users` and `ip-valet-admins`, with their members.
-   Names are compared exactly.
+1. **Groups** (Directory → Groups): those your rules name, for example
+   `ip-valet-users` and `ip-valet-admins`, with their members.
 2. **The site's sign-in**: Applications → Applications → **Create with
    provider**:
    - Application: name `ip-valet`, slug **`ip-valet`** (it is part of the
@@ -182,10 +232,10 @@ smoke test does the same through authentik's API, so these steps are tested.
      *Confidential*, client ID **`ip-valet`** (replace the generated one),
      grant type *Authorization code* (authentik refuses sign-in with
      `invalid_request` without it), redirect URI *Strict*
-     `https://ip.holderhub.net/auth/callback`, signing
-     key *authentik Self-signed Certificate* (required: sso-web refuses tokens
-     signed with the client secret), no encryption key, the default `openid`,
-     `email` and `profile` scope mappings.
+     `https://bytebandit.holderhub.net/auth/callback`, signing key *authentik
+     Self-signed Certificate* (required: sso-web refuses tokens signed with the
+     client secret), no encryption key, the default `openid`, `email` and
+     `profile` scope mappings.
    - Keep the **client secret**, for `sso-web/oidc-client-secret`.
    - ip-valet's guide explains each setting:
      [clients/sso-web/docs/authentik.md](https://github.com/PatrickH298/ip-valet/blob/main/clients/sso-web/docs/authentik.md).
@@ -194,26 +244,42 @@ smoke test does the same through authentik's API, so these steps are tested.
      `ip-valet-forward-auth`, launch URL `blank://blank`, so only one ip-valet
      tile shows in people's library.
    - Provider: **Proxy Provider**, *Forward auth (single application)*,
-     external host `https://ip.holderhub.net`, authorization flow
+     external host `https://bytebandit.holderhub.net`, authorization flow
      `default-provider-authorization-implicit-consent`.
 4. **Who may use it**: on each of the two applications' *Policy / Group / User
-   Bindings*, bind `ip-valet-users` and `ip-valet-admins`. Without bindings
-   every authentik user passes forward auth (sso-web would still turn away
-   anyone its rules do not take).
+   Bindings*, bind the groups your rules name. Without bindings every
+   authentik user passes forward auth (sso-web would still turn away anyone
+   its rules do not take).
 5. **The outpost**: Applications → Outposts → Create: name `ip-valet`, type
    *Proxy*, integration *none* (deployed by hand: this repository), the
    application `ip-valet (forward auth)`. In its advanced settings, set
    `authentik_host: https://auth.holderhub.net/`. Save, then **View Deployment
    Info**: keep the token (`AUTHENTIK_TOKEN`), for `outpost/token`.
 
-### 2. The outpost's secret
+### 2. The host's files
 
-On the VM. `read -rs` keeps the value out of your shell history and off the
-screen:
+On the VM, once per data disk. First the rules, as in
+[Rules](#rules-srvip-valetsso-webenv). Then the database password, in both of
+its files; this refuses to overwrite an existing one, which must keep matching
+the database:
 
 ```bash
 sudo install -d -m 0711 /srv/secrets/ip-valet
 ```
+
+```bash
+sudo sh -euc '
+  [ ! -e /srv/secrets/ip-valet/postgres/password ] || { echo "already there: it must keep matching the database" >&2; exit 1; }
+  p=$(openssl rand -hex 32)
+  install -d -m 0500 -o 70 -g 70 /srv/secrets/ip-valet/postgres
+  install -d -m 0500 -o 65532 -g 65532 /srv/secrets/ip-valet/api
+  printf "%s\n" "$p" | install -m 0400 -o 70 -g 70 /dev/stdin /srv/secrets/ip-valet/postgres/password
+  printf "postgres://ipvalet:%s@postgres:5432/ipvalet?sslmode=disable\n" "$p" | install -m 0400 -o 65532 -g 65532 /dev/stdin /srv/secrets/ip-valet/api/database-url
+'
+```
+
+And the outpost's token. `read -rs` keeps the value out of your shell history
+and off the screen:
 
 ```bash
 sudo install -d -m 0500 -o 1000 -g 1000 /srv/secrets/ip-valet/outpost
@@ -246,7 +312,7 @@ manager.
 docker exec ip-valet-api-1 ipvalet-api create-admin-key --name bootstrap --expires 90d
 ```
 
-Then, on your machine, with your admin client certificate
+Then, on your machine, with your client certificate
 ([Client certificates](#client-certificates)):
 
 ```bash
@@ -254,12 +320,12 @@ read -rsp 'Admin key: ' ADMIN_KEY; echo
 ```
 
 ```bash
-api() { curl -sS --fail-with-body --cert admin.pem --key admin.key -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' "https://ip-admin.holderhub.net$@"; }
+api() { curl -sS --fail-with-body --cert client.pem --key client.key -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' "https://ipvalet-api.holderhub.net$@"; }
 ```
 
-The realm sso-web's rules name (`home` in `compose.yml`), a worker subscribed
-to it (an entry no worker would apply is refused), and a client for sso-web
-bound to it:
+The realm your rules name (`home` in the example), a worker subscribed to it
+(an entry no worker would apply is refused), and a client for sso-web bound to
+it:
 
 ```bash
 api /v1/admin/realms -d '{"name": "home"}'
@@ -312,60 +378,57 @@ docker exec ip-valet-sso-web-1 ipvalet-sso-web check
 
 ### 6. Try it
 
-Open <https://ip.holderhub.net>: authentik asks you to sign in, then the site
-shows your addresses. Point the UniFi worker at the API next
+Open <https://bytebandit.holderhub.net>: authentik asks you to sign in, then
+the site shows your addresses. Point the UniFi worker at the API next
 ([Client certificates](#client-certificates)).
 
 ## Administration
 
-The admin API is at `https://ip-admin.holderhub.net`, behind two locks: a
-client certificate from the admin CA, checked by Traefik before any request
-exists, and an admin key, checked by the API. Use it with `curl` (as in
-[First deploy](#first-deploy)) or from the admin dashboard, running where you
-are, with its own certificate and key. For example, with the dashboard's
-certificate, key and admin key in `~/.ipvalet/dashboard/`:
+The admin API is at `https://ipvalet-api.holderhub.net/v1/admin/`, behind two
+locks: a client certificate from ip-valet's CA, checked by Traefik before any
+request exists, and an admin key, checked by the API. Traefik sends
+`/v1/admin/` to the API's admin listener and everything else on the host to
+its client listener, so a worker's or client's key never works there. Use it
+with `curl` (as in [First deploy](#first-deploy)) or from the admin dashboard,
+running where you are, with its own certificate and key. For example, with
+the dashboard's certificate, key and admin key in `~/.ipvalet/dashboard/`:
 
 ```bash
-docker run --rm -p 127.0.0.1:8090:8090 -e IPVALET_DASHBOARD_API_URL=https://ip-admin.holderhub.net -e IPVALET_DASHBOARD_API_CLIENT_CERT_FILE=/certs/client.crt -e IPVALET_DASHBOARD_API_CLIENT_KEY_FILE=/certs/client.key -e IPVALET_DASHBOARD_API_KEY_FILE=/certs/api-key -v "$HOME/.ipvalet/dashboard:/certs:ro" -v ipvalet-dashboard:/data ghcr.io/patrickh298/ip-valet-dashboard:main
+docker run --rm -p 127.0.0.1:8090:8090 -e IPVALET_DASHBOARD_API_URL=https://ipvalet-api.holderhub.net -e IPVALET_DASHBOARD_API_CLIENT_CERT_FILE=/certs/client.crt -e IPVALET_DASHBOARD_API_CLIENT_KEY_FILE=/certs/client.key -e IPVALET_DASHBOARD_API_KEY_FILE=/certs/api-key -v "$HOME/.ipvalet/dashboard:/certs:ro" -v ipvalet-dashboard:/data ghcr.io/patrickh298/ip-valet-dashboard:main
 ```
 
 The dashboard reloads a renewed certificate from the mounted directory without
 a restart. Give it its own admin key, with an expiry, so its changes show as
-its own in the audit log and it can be revoked alone.
+its own in the audit log and it can be revoked alone. Admin keys from
+`create-admin-key` can expire (`--expires`); the dashboard's overview lists
+keys about to.
 
 **When the ingress is down:** on the VM itself, the admin listener answers at
 `http://172.30.250.3:8081` without a certificate (the VM reaches its internal
 networks; nothing outside it does). An SSH tunnel brings it to your machine:
 `ssh -N -L 8081:172.30.250.3:8081 admin@<ip-valet VM>`, then
-`http://localhost:8081`. Admin keys from
-`create-admin-key` can expire (`--expires`); the dashboard's overview lists
-keys about to.
+`http://localhost:8081`.
 
 ## Client certificates
 
-Two CAs, one per endpoint:
+One CA, ip-valet's (endpoint name `ipvalet` in the ingress), for every client
+of `https://ipvalet-api.holderhub.net`: each worker and client elsewhere, such
+as the UniFi worker beside the firewall, each dashboard, and you. It is a
+second lock in front of the API's keys: Traefik checks the certificate before
+any request exists, the API checks the key, and the key's kind decides what it
+may do. A certificate cannot be revoked (Traefik checks no revocation lists),
+so keep them short-lived; a key can be revoked on its own, in the dashboard.
 
-| CA (endpoint name) | Opens | Certificates for |
-| --- | --- | --- |
-| `ipvalet` | `https://ip-api.holderhub.net`, the client and worker API | Each worker and client elsewhere, such as the UniFi worker beside the firewall |
-| `ipvalet-admin` | `https://ip-admin.holderhub.net`, the admin API | You (for `curl`) and each dashboard |
-
-Each is a second lock in front of an API key: Traefik checks the certificate
-before any request exists, the API checks the key. A certificate cannot be
-revoked (Traefik checks no revocation lists), so keep them short-lived; a key
-can be revoked on its own, in the dashboard. Separate CAs mean a certificate
-copied off a worker never reaches the admin API, even with a stolen admin key.
-
-The CAs and certificates are made exactly as in the ingress stack's
+The CA and certificates are made exactly as in the ingress stack's
 [operations guide](https://github.com/PatrickH298/traefik-crowdsec/blob/main/docs/operations.md#client-certificate-mtls-endpoints),
-once with the endpoint name `ipvalet` and once with `ipvalet-admin`:
+with the endpoint name `ipvalet`:
 
-1. **Each CA**, on your own machine, never on a VM: `<name>-ca.key` (keep it
-   offline) and `<name>.pem`, which goes to the ingress host
+1. **The CA**, on your own machine, never on a VM: `ipvalet-ca.key` (keep it
+   offline) and `ipvalet.pem`, which goes to the ingress host
    (`mtls_client_cas` in cloud-infra). A certificate, not a key: public.
 2. **Per worker, dashboard or person**: the client makes its key and a
-   request; you sign it for 30 days with the right CA.
-3. **The worker**: `IPVALET_UNIFI_API_URL=https://ip-api.holderhub.net`,
+   request; you sign it for 30 days with the CA.
+3. **The worker**: `IPVALET_UNIFI_API_URL=https://ipvalet-api.holderhub.net`,
    `IPVALET_UNIFI_API_CLIENT_CERT_FILE` and `IPVALET_UNIFI_API_CLIENT_KEY_FILE`
    pointing at the certificate and key, in a mounted directory so renewals load
    without a restart. No CA setting: the server certificate is Let's
@@ -376,20 +439,21 @@ once with the endpoint name `ipvalet` and once with `ipvalet-admin`:
 Check from the worker's machine:
 
 ```bash
-curl --cert client.pem --key client.key https://ip-api.holderhub.net/healthz
+curl --cert client.pem --key client.key https://ipvalet-api.holderhub.net/healthz
 ```
 
 Without a certificate the handshake fails (`alert certificate required`), and
-with the other endpoint's certificate too (`alert unknown ca`); the ingress
-guide's table explains the other alerts. sso-web needs none: it calls the
-client API directly over `sso-api`, inside the VM.
+with another CA's (`alert unknown ca`); the ingress guide's table explains the
+other alerts. sso-web needs none: it calls the client API directly over
+`sso-api`, inside the VM.
 
 ## State and backups
 
 | Path on the VM | Holds | Backup |
 | --- | --- | --- |
 | `/srv/ip-valet/postgres` | Raw PostgreSQL data | Excluded: the database is backed up with `pg_dump` instead |
-| `/srv/secrets/ip-valet` | Secrets | Password manager, or issue them again ([Secrets](#secrets-srvsecretsip-valet)) |
+| `/srv/ip-valet/sso-web.env` | sso-web's rules | Files |
+| `/srv/secrets/ip-valet` | Secrets | Password manager ([Secrets](#secrets-srvsecretsip-valet)) |
 
 Nothing else holds state: the outpost's and sso-web's sessions are in memory
 and end with the container (people pass through authentik again, without a
@@ -399,6 +463,10 @@ on their own, so an outage of this VM leaves no expired access in place.
 For borgmatic on the host (in cloud-infra's configuration):
 
 ```yaml
+source_directories:
+  - /srv/ip-valet
+exclude_patterns:
+  - /srv/ip-valet/postgres
 postgresql_databases:
   - name: ipvalet
     username: ipvalet
@@ -407,12 +475,14 @@ postgresql_databases:
     psql_command: docker exec -i ip-valet-postgres-1 psql
 ```
 
-Over the socket inside the container: no password, no published port. The
-smoke test runs the same `pg_dump`.
+The dump runs over PostgreSQL's local socket inside its container, so it needs
+no password and no published port. The smoke test runs the same `pg_dump`.
 
 **Restoring onto an empty data disk:** stop doco-cd (`docker stop doco-cd`),
-put the secrets back, start PostgreSQL alone, restore, then start the rest and
-doco-cd:
+put the secrets back (or create a new database password pair, as in
+[First deploy](#first-deploy) step 2: the fresh PostgreSQL takes whichever is
+there), restore the rules file with `borgmatic extract`, start PostgreSQL
+alone, restore, then start the rest and doco-cd:
 
 ```bash
 curl -fsSLo /tmp/ip-valet-compose.yml https://raw.githubusercontent.com/PatrickH298/ipvalet-personal-deployment/main/compose.yml
@@ -470,12 +540,14 @@ versioned apart.
 Renovate never proposes them: a major upgrade needs a dump and restore, never a
 plain image bump. Take a fresh `pg_dump`, stop the stack, move
 `/srv/ip-valet/postgres` aside, change the image in a pull request, start
-PostgreSQL alone on the empty directory, restore, then start the rest.
+PostgreSQL alone on the empty directory (it takes the password in
+`postgres/password`), restore, then start the rest.
 
 ## Day to day
 
-doco-cd owns the deployment: change things through pull requests. On the VM,
-for looking:
+doco-cd owns the deployment: change things through pull requests, and the
+rules in their file ([Rules](#rules-srvip-valetsso-webenv)). On the VM, for
+looking:
 
 ```bash
 docker logs --tail 100 ip-valet-api-1
@@ -494,18 +566,36 @@ docker stats --no-stream $(docker ps -q --filter label=com.docker.compose.projec
 ```
 
 **Replacing a secret:** write the new file as in [First deploy](#first-deploy)
-(`install` replaces it), then restart the one service:
+(`install` replaces it), then restart the one service. The services read their
+secret files when they start:
 
 ```bash
 docker restart ip-valet-sso-web-1
 ```
 
-**Who may register what** is sso-web's rules (`IPVALET_SSO_RULE_*` in
-`compose.yml`): authentik groups to ip-valet realms, lifetimes and manual
-entry. ip-valet's
-[sso-web README](https://github.com/PatrickH298/ip-valet/blob/main/clients/sso-web/README.md#rules)
-explains them. A realm a rule names needs a worker subscribed to it, and
-sso-web's client must be bound to it.
+**Changing the database password:** set it in PostgreSQL first (over the
+socket inside the container, which needs no password), then write it into both
+files and restart the API, in one shell:
+
+```bash
+p=$(openssl rand -hex 32)
+```
+
+```bash
+printf "ALTER ROLE ipvalet PASSWORD '%s';\n" "$p" | docker exec -i ip-valet-postgres-1 psql --quiet --username ipvalet --dbname ipvalet
+```
+
+```bash
+printf '%s\n' "$p" | sudo install -m 0400 -o 70 -g 70 /dev/stdin /srv/secrets/ip-valet/postgres/password
+```
+
+```bash
+printf 'postgres://ipvalet:%s@postgres:5432/ipvalet?sslmode=disable\n' "$p" | sudo install -m 0400 -o 65532 -g 65532 /dev/stdin /srv/secrets/ip-valet/api/database-url
+```
+
+```bash
+docker restart ip-valet-api-1; unset p
+```
 
 ## CI
 
@@ -516,34 +606,35 @@ sso-web's client must be bound to it.
   and `ingress/compose.override.yaml` against [Design](#design), in seconds
   and without starting anything: images pinned by digest; no interpolation; no
   published ports; state and secrets only under `/srv`, secrets read-only, per
-  service, never created by Docker; read-only, no capabilities and
-  `no-new-privileges` everywhere; PostgreSQL without a network; no network
-  shared by more than two services, all internal but each service's own way
-  out, none for the API; each service's trusted proxy equal to Traefik's
-  address on its network in the ingress override; the admin listener on the
-  API's fixed address on Traefik's network only; every router to the API
-  requiring the client certificate of its listener's own CA, and every site
-  router going through authentik. It names the exact key that breaks a
-  rule.
+  service, never created by Docker; no rules in the repository;
+  read-only, no capabilities and `no-new-privileges` everywhere; PostgreSQL on
+  the `db` network with the API alone; no network shared by more than two
+  services, all internal but each service's own way out, none for the API;
+  each service's trusted proxy equal to Traefik's address on its network in
+  the ingress override; the admin listener on the API's fixed address on
+  Traefik's network only; every router to the API requiring ip-valet's client
+  certificate, and only `/v1/admin/` going to the admin listener; every site
+  router going through authentik. It names the exact key that breaks a rule.
 - **authentik outpost version** (`ci/check-outpost-version.sh`): the outpost is
   not newer than authentik as authentik-server's `main` deploys it.
 - **Smoke test** (`ci/smoke-test.sh`): starts the ingress stack with
   `ingress/compose.override.yaml`, authentik from authentik-server, and this
-  stack, on a runner with test certificates and throwaway secrets, and
-  configures authentik and ip-valet as in [First deploy](#first-deploy). Then
-  checks: every container running, read-only, without capabilities or root;
-  each network's members exactly as in [Networks](#networks); PostgreSQL with
-  no network and the API with no route out; the admin API out of reach from
-  sso-web's network; the client API and the admin API through Traefik each
-  with its own CA's certificate only, refused without one, with the other's
-  or with a third CA's; ip-valet set up through the admin endpoint; a worker
-  reading its desired state through the client endpoint; the site redirecting to authentik
-  without a session; the detection hosts reachable without one; a full sign-in
-  through authentik, forward auth and sso-web's OpenID Connect; a registration
-  reaching the API; client addresses believed from Traefik only; `pg_dump`
-  working; and a second start (as doco-cd does on every deploy) recreating
-  nothing. `ci/compose.smoke.yaml` is its only change to `compose.yml`: there,
-  authentik is on the same machine.
+  stack, on a runner with test certificates, throwaway secrets and a rules
+  file, and configures authentik and ip-valet as in
+  [First deploy](#first-deploy). Then checks: every container running,
+  read-only, without capabilities or root; each network's members exactly as
+  in [Networks](#networks); PostgreSQL and the API with no route out; the
+  admin listener out of reach from sso-web's network, and the client listener
+  without the admin routes; the API through Traefik with ip-valet's client
+  certificate, refused without one or with another CA's; ip-valet set up
+  through `/v1/admin/`, which refuses a worker's key; a worker reading its
+  desired state; the site redirecting to authentik without a session; the
+  detection hosts reachable without one; a full sign-in through authentik,
+  forward auth and sso-web's OpenID Connect, with the rules from the host; a
+  registration reaching the API; client addresses believed from Traefik only;
+  `pg_dump` working; and a second start (as doco-cd does on every deploy)
+  recreating nothing. `ci/compose.smoke.yaml` is its only change to
+  `compose.yml`: there, authentik is on the same machine.
 
 `Lint`, `Compose config`, `authentik outpost version` and `Smoke test` work as
 required status checks. Actions are pinned by commit SHA and the lint tools by
