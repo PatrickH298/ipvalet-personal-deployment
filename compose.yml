@@ -7,14 +7,15 @@
 #   - images pinned as tag@digest, updated by Renovate;
 #   - state bind-mounted under /srv (the data disk);
 #   - secrets only as files under /srv/secrets/ip-valet, one directory per
-#     service, and sso-web's rules in /srv/ip-valet/sso-web.env: never in this
-#     repository (it is public), no ${VAR} placeholders and no .env file;
+#     service, and sso-web's rules in /srv/ip-valet/config/sso-web: never in
+#     this repository (it is public), no ${VAR} placeholders, no env files;
 #   - no published ports: Traefik reaches each service over a network it
 #     shares with that service alone (ingress/compose.override.yaml), and the
 #     API, admin API included, only with a client certificate (mTLS);
 #   - one network per pair of containers that talk, and nothing else on it;
 #   - every container has a read-only root filesystem, drops its
-#     capabilities and runs without root (PostgreSQL's entrypoint aside).
+#     capabilities and runs without root (PostgreSQL's entrypoint aside), and
+#     each image's own healthcheck applies.
 #
 # Host names and Traefik's addresses are the only host-specific values here,
 # and neither is secret.
@@ -85,15 +86,14 @@ services:
           create_host_path: false
 
   # The API server, at ipvalet-api.holderhub.net through Traefik, with a client
-  # certificate from ip-valet's CA only. Two listeners:
-  #   :8080  the client and worker API: everything but /v1/admin/, for workers
-  #          and clients elsewhere; sso-web here calls it directly;
-  #   :8081  the admin API: /v1/admin/, for the dashboard and you. It listens
-  #          on the API's address on edge-ipvalet-api only, so sso-web cannot
-  #          reach it.
+  # certificate from ip-valet's CA only: workers and clients elsewhere, the
+  # dashboard and you. One listener, :8080, serves everything: the client and
+  # worker APIs, the admin API under /v1/admin/ (admin keys only), /healthz
+  # and /readyz. sso-web here calls it directly, with a client key. Its
+  # healthcheck (the image's) asks /readyz, which needs the database too.
   # No route out: every network it is on is internal.
   api:
-    image: ghcr.io/patrickh298/ip-valet-api:main@sha256:5bb375c26025a203df50b2cf1edda2af055c3eb7c238ce63a4b898889e96e313
+    image: ghcr.io/patrickh298/ip-valet-api:main@sha256:fba8cf2b92923d484cbb28be73a132edeb2e3ba7925a31384f153fa79beba208
     <<: *hardening
     depends_on:
       postgres:
@@ -103,11 +103,8 @@ services:
       # over the db network.
       IPVALET_DATABASE_URL_FILE: /run/secrets/database-url
       IPVALET_LISTEN_ADDR: ":8080"
-      # Only the API's fixed address on edge-ipvalet-api, which it shares with
-      # Traefik alone: sso-web, on sso-api, cannot reach the admin API.
-      IPVALET_ADMIN_LISTEN_ADDR: 172.30.250.3:8081
-      # Nothing scrapes them.
-      IPVALET_METRICS_ADDR: ""
+      # No /metrics: nothing scrapes them, and they need no key.
+      IPVALET_METRICS: "false"
       # Believe X-Forwarded-For from Traefik's address on edge-ipvalet-api
       # only (ingress/compose.override.yaml). Clients' addresses go into the
       # audit log and the failed-authentication throttle.
@@ -117,7 +114,8 @@ services:
     pids_limit: 256
     networks:
       edge-ipvalet-api:
-        # Fixed, for the admin listener; outside the network's ip_range, so
+        # Fixed, so the VM itself finds the API when the ingress is down
+        # (README.md, "Administration"); outside the network's ip_range, so
         # nothing else can take it (ingress/compose.override.yaml).
         ipv4_address: 172.30.250.3
       sso-api: {}
@@ -132,41 +130,30 @@ services:
           create_host_path: false
     labels:
       traefik.enable: "true"
-      # Both routers: Traefik reaches every service of a container over the
-      # one network this names.
       traefik.docker.network: edge-ipvalet-api
-      # mTLS only, on both: Traefik refuses the TLS handshake unless the
-      # client presents a certificate from ip-valet's client CA
-      # (traefik/client-ca/ipvalet.pem on the host). The API then still
-      # authenticates every call with its own keys, which, unlike
-      # certificates, can be revoked one by one.
       traefik.http.routers.ipvalet-api.rule: Host(`ipvalet-api.holderhub.net`)
       traefik.http.routers.ipvalet-api.service: ipvalet-api
+      # mTLS only: Traefik refuses the TLS handshake unless the client
+      # presents a certificate from ip-valet's client CA
+      # (traefik/client-ca/ipvalet.pem on the host). The API then still
+      # authenticates every call with its own keys, whose kind decides what
+      # they may do, and which, unlike certificates, can be revoked one by one.
       traefik.http.routers.ipvalet-api.tls.options: mtls-ipvalet@file
       traefik.http.services.ipvalet-api.loadbalancer.server.port: "8080"
-      # The longer rule wins over the router above for /v1/admin/.
-      traefik.http.routers.ipvalet-admin.rule: Host(`ipvalet-api.holderhub.net`) && PathPrefix(`/v1/admin/`)
-      traefik.http.routers.ipvalet-admin.service: ipvalet-admin
-      traefik.http.routers.ipvalet-admin.tls.options: mtls-ipvalet@file
-      traefik.http.services.ipvalet-admin.loadbalancer.server.port: "8081"
 
   # The registration site, behind authentik twice over: Traefik lets nobody
   # reach it without an authentik session (forward auth through the outpost
   # below), and the site then signs people in itself with OpenID Connect, which
   # with that session needs no further prompt. The address-detection hosts are
   # not behind forward auth: the page's script calls them without cookies, and
-  # they answer only with a token the signed-in page issued.
+  # they answer only with a token the signed-in page issued. Its healthcheck
+  # (the image's) asks /healthz; it starts once the API is healthy.
   sso-web:
-    image: ghcr.io/patrickh298/ip-valet-sso-web:main@sha256:b390cbd06d508fc506ec24d4dc6a90279c7f47b6926cb7342f64f35858b12897
+    image: ghcr.io/patrickh298/ip-valet-sso-web:main@sha256:e0a5e2d2fe423beffa1a15bd10c866363a5aa7881c37eebf2199a28e10a07934
     <<: *hardening
-    # Who may register what: the rules (IPVALET_SSO_RULE_*), on the data disk,
-    # so they stay out of this public repository and survive a rebuild of the
-    # VM (README.md, "Rules"). Compose reads the file where it runs: doco-cd
-    # needs it mounted at the same path. Settings under environment below win
-    # over the file's.
-    env_file:
-      - path: /srv/ip-valet/sso-web.env
-        required: true
+    depends_on:
+      api:
+        condition: service_healthy
     environment:
       IPVALET_SSO_PUBLIC_URL: https://bytebandit.holderhub.net
       # Directly, over the sso-api network: no certificate needed, and nothing
@@ -193,6 +180,10 @@ services:
       IPVALET_SSO_DETECT_LISTEN_ADDR: ":8092"
       IPVALET_SSO_DETECT_V4_URL: https://ipv4-detect.holderhub.net/detect
       IPVALET_SSO_DETECT_V6_URL: https://ipv6-detect.holderhub.net/detect
+      # Who may register what: the rules, on the data disk, so they stay out
+      # of this public repository and survive a rebuild of the VM (README.md,
+      # "Rules"). Read at start: restart sso-web after changing them.
+      IPVALET_SSO_RULES_FILE: /config/rules.conf
     stop_grace_period: 20s
     mem_limit: 128m
     pids_limit: 128
@@ -205,6 +196,14 @@ services:
       - type: bind
         source: /srv/secrets/ip-valet/sso-web
         target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+      # rules.conf, readable by uid 65532. The directory, not the file, so a
+      # replaced file shows on the next restart.
+      - type: bind
+        source: /srv/ip-valet/config/sso-web
+        target: /config
         read_only: true
         bind:
           create_host_path: false

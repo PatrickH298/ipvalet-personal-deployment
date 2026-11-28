@@ -3,8 +3,7 @@
 # README.md, "Design": what porting a change from ip-valet's own example could
 # undo (a published port, a ${VAR}, a shared network, an unpinned image, rules
 # in this public repository...), and that the two files agree on networks and
-# Traefik's addresses. Takes seconds, starts nothing and reads no secret: it
-# drops the env file (sso-web's rules), which exists on the VM only.
+# Traefik's addresses. Takes seconds, starts nothing and reads no secret.
 # ci/smoke-test.sh checks the same properties on running containers.
 # The filters below are jq programs: their $names are jq variables.
 # shellcheck disable=SC2016
@@ -25,26 +24,11 @@ check() { # <what must hold> <jq filter printing each offender> [jq args...]
   fi
 }
 
-# Compose versions differ on whether they need a service's env files to
-# exist even without resolving them: an override drops env_file from every
-# service, so no version looks for /srv/ip-valet/sso-web.env.
-stub=$(mktemp)
-no_env_files=$(mktemp)
-trap 'rm -f "$stub" "$no_env_files"' EXIT
-services=$(awk '/^services:/ { inside = 1; next }
-  /^[^[:space:]#]/ { inside = 0 }
-  inside && /^  [A-Za-z0-9_.-]+:/ { sub(/:.*/, ""); sub(/^ +/, ""); print }' compose.yml)
-{
-  echo "services:"
-  for svc in $services; do printf '  %s:\n    env_file: !reset []\n' "$svc"; done
-} >"$no_env_files"
-compose() { docker compose -f compose.yml -f "$no_env_files" "$@"; }
-
-compose config --quiet
+docker compose -f compose.yml config --quiet
 echo "ok:   compose.yml is valid"
-[ "$(compose config --services | sort)" = "$(sort <<<"$services")" ] \
-  || { echo "FAIL: the services found in compose.yml are not the services Compose sees"; exit 1; }
-config=$(compose config --no-interpolate --format json)
+config=$(docker compose -f compose.yml config --no-interpolate --format json)
+stub=$(mktemp)
+trap 'rm -f "$stub"' EXIT
 
 # The ingress override on its own is not a project (Traefik's service comes
 # from the ingress stack): give it a stand-in image to read it.
@@ -73,10 +57,24 @@ check "secrets mounted read-only, and never created by Docker (create_host_path:
 check "one secrets directory per service, its own" \
   '.services | to_entries[] | .key as $svc | .value.volumes[]? | select(.type == "bind" and (.source | startswith("/srv/secrets/")))
    | select(.source != "/srv/secrets/ip-valet/\($svc | sub("^authentik-"; ""))") | "\($svc): \(.source)"'
+check "configuration from the host mounted read-only, and never created by Docker" \
+  '.services | to_entries[] | .key as $svc | .value.volumes[]? | select(.type == "bind" and (.source | startswith("/srv/ip-valet/config/")))
+   | select(.read_only != true or .bind.create_host_path != false) | "\($svc): \(.source)"'
 check "no named volumes: state lives on the data disk" \
   '(.volumes // {}) | keys[]'
-check "no rules in this repository: sso-web reads IPVALET_SSO_RULE_* from /srv/ip-valet/sso-web.env" \
+check "no env files: Compose would read them where it runs, inside doco-cd" \
+  '.services | to_entries[] | select(.value.env_file) | .key'
+check "no rules in this repository: no IPVALET_SSO_RULE_* variables" \
   '.services[].environment // {} | keys[] | select(startswith("IPVALET_SSO_RULE_"))'
+check "sso-web reads its rules from a file in a read-only mount of /srv/ip-valet/config/sso-web" \
+  '.services["sso-web"] | (.environment.IPVALET_SSO_RULES_FILE // "unset") as $file
+   | select([.volumes[]? | select(.type == "bind" and .source == "/srv/ip-valet/config/sso-web" and .read_only == true)
+             | .target as $target | select($file | startswith($target + "/"))] | length == 0)
+   | "IPVALET_SSO_RULES_FILE \($file)"'
+check "no image's healthcheck turned off" \
+  '.services | to_entries[] | select(.value.healthcheck.disable == true) | .key'
+check "sso-web starts once the API is healthy" \
+  'select(.services["sso-web"].depends_on.api.condition != "service_healthy") | "sso-web"'
 check "no Docker socket" \
   '.services | to_entries[] | select([.value.volumes[]?.source // ""] | any(test("docker\\.sock"))) | .key'
 
@@ -142,23 +140,21 @@ check "each service trusts X-Forwarded-For from Traefik's address on its network
    | select(($trust | sub("/32$"; "")) != $traefik)
    | "\($svc): \($vars[$svc] // "no trusted-proxy variable known") is \($trust), Traefik is \($traefik) on \($net)"' \
   --argjson ingress_cfg "$ingress"
-check "the admin API listens only on the API's fixed address on its Traefik network, not on sso-api" \
-  '.services.api | (.environment.IPVALET_ADMIN_LISTEN_ADDR // "") as $listen
-   | (.networks["edge-ipvalet-api"].ipv4_address // "none") as $fixed
-   | select(($listen | split(":")[0]) != $fixed or $fixed == $ingress_cfg.services.traefik.networks["edge-ipvalet-api"].ipv4_address)
-   | "IPVALET_ADMIN_LISTEN_ADDR \($listen), the API on edge-ipvalet-api \($fixed)"' \
+check "the API: metrics off (they need no key), no retired listener settings" \
+  '.services.api.environment | select(.IPVALET_METRICS != "false" or has("IPVALET_ADMIN_LISTEN_ADDR") or has("IPVALET_METRICS_ADDR"))
+   | "IPVALET_METRICS \(.IPVALET_METRICS // "unset"); \([keys[] | select(. == "IPVALET_ADMIN_LISTEN_ADDR" or . == "IPVALET_METRICS_ADDR")] | join(" "))"'
+check "the API's fixed address on its Traefik network is not Traefik's" \
+  'select(.services.api.networks["edge-ipvalet-api"].ipv4_address == $ingress_cfg.services.traefik.networks["edge-ipvalet-api"].ipv4_address)
+   | "both \(.services.api.networks["edge-ipvalet-api"].ipv4_address)"' \
   --argjson ingress_cfg "$ingress"
-# The client API (8080) for everything on the API's host but /v1/admin/,
-# which goes to the admin API (8081); both with ip-valet's client CA. A router
-# to any other port fails.
-check "every router to the API requires ip-valet's client certificate (mtls-ipvalet@file), and reaches 8080, or 8081 for /v1/admin/ only" \
+# One listener serves the whole API, admin routes included; the API's keys
+# decide who may use which.
+check "every router to the API requires ip-valet's client certificate (mtls-ipvalet@file) and reaches its listener, 8080" \
   '$labels | to_entries[] | select(.key | test("^traefik\\.http\\.routers\\.[^.]+\\.rule$"))
-   | (.key | split(".")[3]) as $r | .value as $rule
+   | (.key | split(".")[3]) as $r
    | ($labels["traefik.http.services.\($labels["traefik.http.routers.\($r).service"] // "-").loadbalancer.server.port"] // "none") as $port
-   | select($labels["traefik.http.routers.\($r).tls.options"] != "mtls-ipvalet@file"
-       or ($port != "8080" and $port != "8081")
-       or ($port == "8081" and ($rule | endswith(" && PathPrefix(`/v1/admin/`)") | not)))
-   | "\($r): port \($port), rule \($rule), tls.options \($labels["traefik.http.routers.\($r).tls.options"] // "none")"' \
+   | select($labels["traefik.http.routers.\($r).tls.options"] != "mtls-ipvalet@file" or $port != "8080")
+   | "\($r): port \($port), tls.options \($labels["traefik.http.routers.\($r).tls.options"] // "none")"' \
   --argjson labels "$(jq '.services.api.labels' <<<"$config")"
 check "every router to the site goes through authentik (ipvalet-authentik@docker)" \
   '.services["sso-web"].environment.IPVALET_SSO_PUBLIC_URL | sub("^https://"; "") as $site

@@ -4,13 +4,13 @@
 # (PatrickH298/authentik-server), both at their main branch, as deployed, and
 # compose.yml beside them, then checks what README.md promises:
 #
-#   - every container running (and healthy where it has a healthcheck), with
+#   - every container running and healthy (each image's own healthcheck), with
 #     a read-only root filesystem, no capabilities, no-new-privileges and no
 #     published ports; PostgreSQL and the API with no route out;
 #   - each network holding exactly the containers README.md says;
 #   - the API, admin API included, through Traefik only with a client
-#     certificate from ip-valet's CA, then answering a worker and an admin;
-#     the admin API out of sso-web's reach;
+#     certificate from ip-valet's CA, then answering a worker and an admin,
+#     the admin API refusing client and worker keys, and no metrics;
 #   - the site only after authentik sign-in (forward auth through the outpost),
 #     then sso-web's own OpenID Connect sign-in, with rules from the host, and
 #     a registration reaching the API; the detection hosts without forward
@@ -88,13 +88,9 @@ trap cleanup EXIT
 # Captured before grep throughout: with pipefail, `cmd | grep -q` can fail
 # when grep exits early and cmd gets SIGPIPE.
 
-# --- sso-web's rules, on the host, in the format README.md shows ------------------
-# On the VM the file is root's, for doco-cd; here Compose runs as this user.
+# The realm and the authentik group of the rule this test writes for sso-web.
 realm=home
 group=ip-valet-admins
-sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /srv/ip-valet
-printf '%s\n' "IPVALET_SSO_RULE_ADMINS='group=$group realm=$realm max_ttl=30d ttl=7d manual=yes'" |
-  install -m 0600 /dev/stdin /srv/ip-valet/sso-web.env
 
 # --- what compose.yml says ------------------------------------------------------
 config=$(docker compose -f compose.yml config --no-interpolate --format json)
@@ -107,15 +103,11 @@ detect4_host=$(host_of "$(cfg '.services["sso-web"].labels["traefik.http.routers
 detect6_host=$(cfg '.services["sso-web"].labels["traefik.http.routers.ipvalet-detect.rule"]' | sed -E 's/.*\|\| Host\(`([^`]+)`\).*/\1/')
 auth_url=$(cfg '.services["authentik-outpost"].environment.AUTHENTIK_HOST')
 auth_host=${auth_url#https://}
-admin_addr=$(cfg '.services.api.environment.IPVALET_ADMIN_LISTEN_ADDR')
+api_fixed=$(cfg '.services.api.networks["edge-ipvalet-api"].ipv4_address')
 oidc_client_id=$(cfg '.services["sso-web"].environment.IPVALET_SSO_OIDC_CLIENT_ID')
 oidc_slug=$(cfg '.services["sso-web"].environment.IPVALET_SSO_OIDC_ISSUER' | sed -E 's#.*/application/o/([^/]+)/$#\1#')
-# Resolved (without --no-interpolate, which leaves env files unread): the
-# single quotes go, the value stays whole.
-rules=$(docker compose -f compose.yml config --format json | jq -r '.services["sso-web"].environment.IPVALET_SSO_RULE_ADMINS')
-[ "$rules" = "group=$group realm=$realm max_ttl=30d ttl=7d manual=yes" ] ||
-  fail "sso-web does not get its rules from /srv/ip-valet/sso-web.env: '$rules'"
-for v in site_host api_host detect4_host detect6_host auth_host admin_addr oidc_client_id oidc_slug; do
+rules_file=$(cfg '.services["sso-web"].environment.IPVALET_SSO_RULES_FILE')
+for v in site_host api_host detect4_host detect6_host auth_host api_fixed oidc_client_id oidc_slug rules_file; do
   [ -n "${!v}" ] && [ "${!v}" != null ] || fail "could not read $v from compose.yml"
 done
 pass "read from compose.yml: site $site_host, API $api_host, detection $detect4_host and $detect6_host, authentik $auth_host"
@@ -328,13 +320,22 @@ pass "OAuth2 provider and application '$oidc_slug', forward-auth provider, outpo
 
 # --- this stack: the secrets README.md has you put in place, then everything ------------------------
 log "ip-valet: everything"
+# sso-web's rules, in the format README.md shows: a continued line, a comment.
+sudo install -d -m 0750 -o 0 -g 65532 /srv/ip-valet/config/sso-web
+printf '%s\n' "# The smoke test's one rule." \
+  "admins   group=$group realm=$realm max_ttl=30d ttl=7d" \
+  "         manual=yes   # may type in addresses" |
+  sudo install -m 0640 -o 0 -g 65532 /dev/stdin /srv/ip-valet/config/sso-web/rules.conf
 sudo install -d -m 0500 -o 65532 -g 65532 /srv/secrets/ip-valet/sso-web
 sudo install -d -m 0500 -o 1000 -g 1000 /srv/secrets/ip-valet/outpost
 printf '%s\n' "$client_key" | sudo install -m 0400 -o 65532 -g 65532 /dev/stdin /srv/secrets/ip-valet/sso-web/api-key
 printf '%s\n' "$oidc_secret" | sudo install -m 0400 -o 65532 -g 65532 /dev/stdin /srv/secrets/ip-valet/sso-web/oidc-client-secret
 printf '%s\n' "$outpost_token" | sudo install -m 0400 -o 1000 -g 1000 /dev/stdin /srv/secrets/ip-valet/outpost/token
 stack up -d --wait --wait-timeout 300
-pass "every service up; the outpost healthy"
+pass "every service up and healthy"
+sso_check=$(docker exec ip-valet-sso-web-1 ipvalet-sso-web check 2>&1) || fail "sso-web check failed: $sso_check"
+grep -q "${rules_file##*/}" <<<"$sso_check" || fail "sso-web check does not name the rules file: $sso_check"
+pass "sso-web check passes, with its rule from ${rules_file##*/} on the host"
 
 # --- containers ----------------------------------------------------------------------------------
 log "containers"
@@ -342,6 +343,7 @@ services=$(cfg '.services | keys[]')
 for svc in $services; do
   ctr=ip-valet-$svc-1
   [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' "$ctr")" = "true 0" ] || fail "$svc: not running, or restarted"
+  [ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$ctr")" = healthy ] || fail "$svc: not healthy, or no healthcheck"
   [ "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$ctr")" = true ] || fail "$svc: root filesystem is writable"
   [ -z "$(docker port "$ctr")" ] || fail "$svc: publishes ports"
   mounts=$(docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' "$ctr")
@@ -352,7 +354,7 @@ for svc in $services; do
   grep -qE '^NoNewPrivs:[[:space:]]+1$' <<<"$status" || fail "$svc: no-new-privileges is off"
   grep -qE '^Uid:[[:space:]]+[1-9]' <<<"$status" || fail "$svc: main process runs as root"
 done
-pass "running, read-only, no capabilities, no-new-privileges, not root, no ports, no socket: $(tr '\n' ' ' <<<"$services")"
+pass "running, healthy, read-only, no capabilities, no-new-privileges, not root, no ports, no socket: $(tr '\n' ' ' <<<"$services")"
 
 # --- networks ----------------------------------------------------------------------------------------
 log "networks"
@@ -385,22 +387,11 @@ has_default_route ip-valet-sso-web-1 || fail "sso-web has no route out"
 has_default_route ip-valet-authentik-outpost-1 || fail "the outpost has no route out"
 pass "postgres and the API have no route out; sso-web and the outpost have one each"
 
-# The admin listener is on the API's address on edge-ipvalet-api only: from
-# sso-api, where sso-web is, the client listener answers and it does not.
-from_sso_api() { # <url>; the PostgreSQL image, pinned and pulled, has BusyBox's wget
-  docker run --rm --network ip-valet_sso-api --entrypoint wget "$(cfg .services.postgres.image)" -q -T 5 -O /dev/null "$1" 2>&1
-}
-from_sso_api http://api:8080/healthz >/dev/null || fail "the client listener does not answer on sso-api"
-! from_sso_api "http://api:${admin_addr##*:}/healthz" >/dev/null || fail "the admin API answers on sso-api, where sso-web is"
-# Nor does the client listener serve the admin routes: 404, not 401.
-not_admin=$(from_sso_api http://api:8080/v1/admin/realms || true)
-[[ $not_admin == *404* ]] || fail "the client listener does not answer 404 for /v1/admin/: $not_admin"
-pass "from sso-api, the client listener answers, without the admin routes, and the admin listener does not"
-# For when the ingress is down: the VM itself reaches the admin listener
-# (README.md, "Administration").
+# For when the ingress is down: the VM itself reaches the API at its fixed
+# address (README.md, "Administration").
 [ "$(env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
-  "http://$admin_addr/healthz")" = 200 ] || fail "the VM does not reach the admin listener at $admin_addr"
-pass "the VM itself reaches the admin listener at $admin_addr"
+  "http://$api_fixed:8080/readyz")" = 200 ] || fail "the VM does not reach the API at $api_fixed:8080"
+pass "the VM itself reaches the API at $api_fixed:8080"
 
 # --- the API through Traefik: mTLS ------------------------------------------------------------------
 log "the API through Traefik: client certificates"
@@ -423,13 +414,19 @@ tls_alert "$api_host" 'certificate required' || fail "API without a certificate:
 pass "API without a certificate: handshake refused"
 tls_alert "$api_host" 'unknown ca' --cert "$pki/rogue.pem" --key "$pki/rogue.key" || fail "API with another CA's certificate: not refused with 'unknown ca'"
 pass "API with another CA's certificate: handshake refused"
-# /v1/admin/ reaches the admin listener, which takes admin keys only.
+# The admin API takes admin keys only: not sso-web's client key, not a worker's.
 [ "$(c -o /dev/null -w '%{http_code}' --cert "$pki/worker.pem" --key "$pki/worker.key" -H "Authorization: Bearer $admin_key" \
-  "https://$api_host/v1/admin/realms")" = 200 ] || fail "https://$api_host/v1/admin/ does not reach the admin API"
-worker_on_admin=$(c -o /dev/null -w '%{http_code}' --cert "$pki/worker.pem" --key "$pki/worker.key" \
-  -H "Authorization: Bearer $worker_key" "https://$api_host/v1/admin/realms")
-case $worker_on_admin in 401 | 403) ;; *) fail "a worker's key on the admin API got $worker_on_admin" ;; esac
-pass "/v1/admin/ reaches the admin API, which refuses a worker's key ($worker_on_admin)"
+  "https://$api_host/v1/admin/realms")" = 200 ] || fail "https://$api_host/v1/admin/ refuses an admin key"
+for kind in client worker; do
+  key_var=${kind}_key
+  got=$(c -o /dev/null -w '%{http_code}' --cert "$pki/worker.pem" --key "$pki/worker.key" \
+    -H "Authorization: Bearer ${!key_var}" "https://$api_host/v1/admin/realms")
+  case $got in 401 | 403) ;; *) fail "a $kind key on the admin API got $got" ;; esac
+done
+pass "the admin API answers an admin key, and refuses client and worker keys"
+metrics=$(c -o /dev/null -w '%{http_code}' --cert "$pki/worker.pem" --key "$pki/worker.key" "https://$api_host/metrics")
+[ "$metrics" = 404 ] || fail "/metrics answered $metrics, not 404"
+pass "no metrics (/metrics: 404)"
 
 desired=$(c --fail-with-body --cert "$pki/worker.pem" --key "$pki/worker.key" -H "Authorization: Bearer $worker_key" \
   -H 'X-Forwarded-For: 198.51.100.77' "https://$api_host/v1/worker/desired-state")
@@ -441,6 +438,13 @@ c -o /dev/null --cert "$pki/worker.pem" --key "$pki/worker.key" -H 'Authorizatio
 # --- the site: forward auth, then sso-web's own sign-in -------------------------------------------------
 log "the site: authentik, then sso-web"
 jar=$tmp/cookies
+# Traefik routes to a container only once it reports healthy, and picks the
+# change up a moment later: wait for the site's routers, and the outpost's
+# middleware they use, rather than test before them.
+for _ in $(seq 1 30); do
+  [ "$(c -o /dev/null -w '%{http_code}' "$site_url/" || true)" = 302 ] && break
+  sleep 2
+done
 code_location=$(c -o /dev/null -w '%{http_code} %{redirect_url}' -c "$jar" -b "$jar" "$site_url/")
 case $code_location in
   "302 https://$site_host/outpost.goauthentik.io/"* | "302 https://$auth_host/"*) ;;
