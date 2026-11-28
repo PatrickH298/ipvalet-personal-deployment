@@ -73,7 +73,7 @@ them being undone.
 | All ports published | None. Traefik reaches each service over a network it shares with that service alone | Nothing reaches ip-valet around TLS, CrowdSec and the WAF, and nobody can forge `X-Forwarded-For` |
 | One default network | One network per pair of containers that talk, internal unless it is a service's own way out ([Networks](#networks)) | The API, the site, the outpost and the database cannot reach one another except where they must; the API and PostgreSQL have no route out |
 | Every peer's `X-Forwarded-For` believed | Only Traefik's fixed address on the service's own network | Otherwise any other container could claim any address, and sso-web registers the address it detects |
-| The API's port published | Through Traefik only, admin API (`/v1/admin/`) included, with a client certificate; `IPVALET_METRICS=false` | Reachable from anywhere you hold a certificate, and then only as far as your key goes: admin keys for the admin API. Metrics need no key, and nothing scrapes them. |
+| The API's port published | No port published for any service; the API, admin API (`/v1/admin/`) included, only through Traefik, with a client certificate; `IPVALET_METRICS=false` | Reachable from anywhere you hold a certificate, and then only as far as your key goes: admin keys for the admin API. Without the ingress, nothing outside reaches the API or the site, a dashboard or client included: only a container attached to their Docker networks could. Metrics need no key, and nothing scrapes them. |
 | No dashboard, UniFi worker | Not here | The dashboard runs where you are ([Administration](#administration)); the worker runs beside the firewall it manages; both reach the API over mTLS |
 | Default privileges | Read-only root filesystems, every capability dropped (PostgreSQL keeps the five its entrypoint needs to drop to its own user), `no-new-privileges`, memory and process limits, rotated logs | Least privilege, as in the ingress stack |
 
@@ -90,7 +90,7 @@ overwrite them with weaker ones.
 
 | Network | Members | Internal | Carries |
 | --- | --- | --- | --- |
-| `edge-ipvalet-api` | Traefik (`172.30.250.2`), API (`172.30.250.3`) | yes | Requests to the API |
+| `edge-ipvalet-api` | Traefik (`172.30.250.2`), API | yes | Requests to the API |
 | `edge-ipvalet-site` | Traefik (`172.30.251.2`), sso-web | yes | Requests to the site and the detection hosts |
 | `edge-ipvalet-outpost` | Traefik (`172.30.252.2`), outpost | yes | Forward-auth checks and the outpost's own pages |
 | `ip-valet_db` | API, PostgreSQL | yes | The API's database connection, to `postgres:5432` |
@@ -405,11 +405,12 @@ its own in the audit log and it can be revoked alone. Admin keys from
 `create-admin-key` can expire (`--expires`); the dashboard's overview lists
 keys about to.
 
-**When the ingress is down:** on the VM itself, the API answers at
-`http://172.30.250.3:8080` without a certificate (the VM reaches its internal
-networks; nothing outside it does), with the same keys. An SSH tunnel brings it
-to your machine: `ssh -N -L 8080:172.30.250.3:8080 admin@<ip-valet VM>`, then
-`http://localhost:8080`.
+**When the ingress is down,** so is administration from outside: no service
+publishes a port, so neither the dashboard nor any client reaches the API (or
+the site) until the ingress is back. sso-web and the API keep talking over
+`sso-api`, and workers keep expiring addresses on their own. On the VM,
+`docker exec ip-valet-api-1 ipvalet-api create-admin-key` still works: it
+talks to the database, not the network.
 
 ## Client certificates
 
@@ -626,8 +627,8 @@ docker restart ip-valet-api-1; unset p
   [First deploy](#first-deploy). Then checks: every container running and
   healthy, read-only, without capabilities or root; sso-web's `check` passing
   with the rule from the file; each network's members exactly as in
-  [Networks](#networks); PostgreSQL and the API with no route out; the VM
-  reaching the API at its fixed address; the API through Traefik with
+  [Networks](#networks); PostgreSQL and the API with no route out; the API
+  through Traefik with
   ip-valet's client certificate, refused without one or with another CA's;
   ip-valet set up through `/v1/admin/`, which refuses client and worker keys;
   no metrics; a worker reading its desired state; the site redirecting to authentik without a session; the

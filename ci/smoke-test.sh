@@ -103,11 +103,10 @@ detect4_host=$(host_of "$(cfg '.services["sso-web"].labels["traefik.http.routers
 detect6_host=$(cfg '.services["sso-web"].labels["traefik.http.routers.ipvalet-detect.rule"]' | sed -E 's/.*\|\| Host\(`([^`]+)`\).*/\1/')
 auth_url=$(cfg '.services["authentik-outpost"].environment.AUTHENTIK_HOST')
 auth_host=${auth_url#https://}
-api_fixed=$(cfg '.services.api.networks["edge-ipvalet-api"].ipv4_address')
 oidc_client_id=$(cfg '.services["sso-web"].environment.IPVALET_SSO_OIDC_CLIENT_ID')
 oidc_slug=$(cfg '.services["sso-web"].environment.IPVALET_SSO_OIDC_ISSUER' | sed -E 's#.*/application/o/([^/]+)/$#\1#')
 rules_file=$(cfg '.services["sso-web"].environment.IPVALET_SSO_RULES_FILE')
-for v in site_host api_host detect4_host detect6_host auth_host api_fixed oidc_client_id oidc_slug rules_file; do
+for v in site_host api_host detect4_host detect6_host auth_host oidc_client_id oidc_slug rules_file; do
   [ -n "${!v}" ] && [ "${!v}" != null ] || fail "could not read $v from compose.yml"
 done
 pass "read from compose.yml: site $site_host, API $api_host, detection $detect4_host and $detect6_host, authentik $auth_host"
@@ -387,11 +386,6 @@ has_default_route ip-valet-sso-web-1 || fail "sso-web has no route out"
 has_default_route ip-valet-authentik-outpost-1 || fail "the outpost has no route out"
 pass "postgres and the API have no route out; sso-web and the outpost have one each"
 
-# For when the ingress is down: the VM itself reaches the API at its fixed
-# address (README.md, "Administration").
-[ "$(env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
-  "http://$api_fixed:8080/readyz")" = 200 ] || fail "the VM does not reach the API at $api_fixed:8080"
-pass "the VM itself reaches the API at $api_fixed:8080"
 
 # --- the API through Traefik: mTLS ------------------------------------------------------------------
 log "the API through Traefik: client certificates"

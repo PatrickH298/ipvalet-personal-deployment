@@ -32,8 +32,7 @@ services:
         ipv4_address: 172.30.252.2
 
 networks:
-  # Traefik to the API (an mTLS router). The API has the fixed address .3
-  # here (compose.yml), so the VM finds it when the ingress is down.
+  # Traefik to the API (an mTLS router).
   edge-ipvalet-api:
     name: edge-ipvalet-api
     internal: true

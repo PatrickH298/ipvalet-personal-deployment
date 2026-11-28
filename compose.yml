@@ -11,7 +11,9 @@
 #     this repository (it is public), no ${VAR} placeholders, no env files;
 #   - no published ports: Traefik reaches each service over a network it
 #     shares with that service alone (ingress/compose.override.yaml), and the
-#     API, admin API included, only with a client certificate (mTLS);
+#     API, admin API included, only with a client certificate (mTLS). Without
+#     the ingress, nothing outside reaches them: only a container attached to
+#     their Docker networks could;
 #   - one network per pair of containers that talk, and nothing else on it;
 #   - every container has a read-only root filesystem, drops its
 #     capabilities and runs without root (PostgreSQL's entrypoint aside), and
@@ -113,11 +115,7 @@ services:
     mem_limit: 256m
     pids_limit: 256
     networks:
-      edge-ipvalet-api:
-        # Fixed, so the VM itself finds the API when the ingress is down
-        # (README.md, "Administration"); outside the network's ip_range, so
-        # nothing else can take it (ingress/compose.override.yaml).
-        ipv4_address: 172.30.250.3
+      edge-ipvalet-api: {}
       sso-api: {}
       db: {}
     volumes:

@@ -44,7 +44,7 @@ check 'no interpolation: no ${VAR} for a .env file to fill in ($$, an escaped $,
    | select(if ($p[0] == "services" and ($p[2] == "entrypoint" or $p[2] == "command"))
             then ($v | gsub("\\$\\$"; "") | contains("$")) else ($v | contains("$")) end)
    | $p | map(tostring) | join(".")'
-check "no published ports" \
+check "no published ports: without the ingress, only a container on a service's networks reaches it" \
   '.services | to_entries[] | select(.value.ports) | .key'
 
 # --- state and secrets ---------------------------------------------------------------
@@ -143,10 +143,6 @@ check "each service trusts X-Forwarded-For from Traefik's address on its network
 check "the API: metrics off (they need no key), no retired listener settings" \
   '.services.api.environment | select(.IPVALET_METRICS != "false" or has("IPVALET_ADMIN_LISTEN_ADDR") or has("IPVALET_METRICS_ADDR"))
    | "IPVALET_METRICS \(.IPVALET_METRICS // "unset"); \([keys[] | select(. == "IPVALET_ADMIN_LISTEN_ADDR" or . == "IPVALET_METRICS_ADDR")] | join(" "))"'
-check "the API's fixed address on its Traefik network is not Traefik's" \
-  'select(.services.api.networks["edge-ipvalet-api"].ipv4_address == $ingress_cfg.services.traefik.networks["edge-ipvalet-api"].ipv4_address)
-   | "both \(.services.api.networks["edge-ipvalet-api"].ipv4_address)"' \
-  --argjson ingress_cfg "$ingress"
 # One listener serves the whole API, admin routes included; the API's keys
 # decide who may use which.
 check "every router to the API requires ip-valet's client certificate (mtls-ipvalet@file) and reaches its listener, 8080" \
