@@ -162,13 +162,13 @@ services:
       IPVALET_SSO_PROVIDER: oidc
       # authentik's OAuth2 provider for application "ip-valet" (README.md).
       # Reached at its public URL, over sso-web's own way out.
-      IPVALET_SSO_OIDC_ISSUER: https://auth.holderhub.net/application/o/ip-valet/
-      IPVALET_SSO_OIDC_CLIENT_ID: ip-valet
+      IPVALET_SSO_OIDC_ISSUER: https://auth.holderhub.net/application/o/byte-bandit-sso/
+      IPVALET_SSO_OIDC_CLIENT_ID: 3PgZDxWoF5V1EbizB7iwQ80z27Pj1iv7xQucmVaE
       IPVALET_SSO_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc-client-secret
       # authentik sends groups with the profile scope.
       IPVALET_SSO_OIDC_SCOPES: openid profile email
       # Ends the authentik session, and with it the outpost's.
-      IPVALET_SSO_LOGOUT_URL: https://auth.holderhub.net/application/o/ip-valet/end-session/
+      IPVALET_SSO_LOGOUT_URL: https://auth.holderhub.net/application/o/byte-bandit-sso/end-session/
       # The address the site detects is what people register with one click:
       # believe X-Forwarded-For from Traefik's address on edge-ipvalet-site
       # and nothing else (ingress/compose.override.yaml).
