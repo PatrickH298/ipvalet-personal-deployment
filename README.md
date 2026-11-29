@@ -9,8 +9,9 @@ authentik itself runs on its own VM
 ([authentik-server](https://github.com/PatrickH298/authentik-server)) at
 <https://auth.holderhub.net>.
 
-This repository is the deployed state. doco-cd on the VM polls `main` and
-applies `compose.yml`; Renovate opens a pull request for every image update;
+This repository is the deployed state. stack-sync on the VM
+([cloud-infra](https://github.com/PatrickH298/cloud-infra)) fetches `main`
+every 3 minutes and applies `compose.yml`; Renovate opens a pull request for every image update;
 merging deploys it. The repository is **public**: it holds no secrets, and
 must never hold one. Who may register what (sso-web's rules) lives on the VM's
 data disk too ([Rules](#rules)).
@@ -49,9 +50,8 @@ them from `compose.yml`.
 
 | Path | What it is | Who changes it |
 | --- | --- | --- |
-| `compose.yml` | The file doco-cd deploys | Renovate (image digests and tags), you (everything else) |
+| `compose.yml` | The file stack-sync deploys | Renovate (image digests and tags), you (everything else) |
 | `ingress/compose.override.yaml` | The ingress stack's per-host override on this VM: the networks Traefik shares with each service | You; cloud-infra puts it in place ([below](#what-the-host-must-provide)) |
-| `.doco-cd.yml` | doco-cd deployment settings: project name, compose file, timeout | You |
 | `.github/workflows/ci.yml` | Lint, static checks, the outpost version check, and an end-to-end smoke test | You |
 | `ci/` | The checks, the smoke test and its CI-only overrides, and the lint tools' pinned versions and hashes | You, Renovate |
 | `renovate.json` | Renovate settings | You |
@@ -104,7 +104,8 @@ shared `edge` network.
 
 ## What the host must provide
 
-The host bootstrap (cloud-infra) owns these; nothing here can do them:
+cloud-infra (its host bootstrap and stack-sync, `hosts/ip-valet/` there)
+owns these; nothing here can do them:
 
 - **`/srv` mounted from the data disk** before Docker starts. PostgreSQL's
   data, the secrets and sso-web's rules live there, and the disk outlives VM
@@ -113,17 +114,17 @@ The host bootstrap (cloud-infra) owns these; nothing here can do them:
   - `ingress/compose.override.yaml` from this repository as its
     `compose.override.yaml`, and listed last in its `COMPOSE_FILE`
     (`compose.yaml:overlays/acme-dns-cloudflare.yaml:compose.override.yaml`).
-    The ingress's AWS guide passes such a file as `compose_override`; take it
-    from this repository at a pinned commit rather than keeping a copy that can
-    drift.
+    stack-sync copies it from its checkout of this repository on every run,
+    so the ingress always has the networks of the `compose.yml` it deploys,
+    and redeploys the ingress first when they change.
   - The wildcard overlay with `ACME_DNS_DOMAIN=holderhub.net`.
   - `MTLS_CLIENT_CAS=ipvalet` and ip-valet's client CA certificate as
-    `traefik/client-ca/ipvalet.pem` (`mtls_client_cas = { ipvalet = ... }` in
-    the ingress's AWS guide). [Client certificates](#client-certificates)
-    explains the CA.
-- **doco-cd** polling this repository's `main`. It needs nothing mounted for
-  this stack: `compose.yml` reads no env file, and Docker resolves the bind
-  mounts, the rules and secrets included, on the host.
+    `traefik/client-ca/ipvalet.pem` (cloud-infra's README, "ip-valet's client
+    CA"). [Client certificates](#client-certificates) explains the CA.
+- **stack-sync** deploying this repository's `main`, after the ingress
+  (cloud-infra's `hosts/ip-valet/stacks.json`). `compose.yml` reads no env
+  file; Docker resolves the bind mounts, the rules and secrets included, on
+  the host.
 - **DNS** (Terraform in cloud-infra, Cloudflare, grey cloud):
 
   | Name | Records |
@@ -157,7 +158,8 @@ service alone, owned by the user that service runs as:
 
 Directories are mode 0500 and files 0400. Docker never creates them
 (`create_host_path: false`): until a service's directory exists, Compose does
-not create that service, and doco-cd retries on its next poll.
+not create that service, and stack-sync retries on its next run (every
+3 minutes).
 
 **The database password** is set when PostgreSQL initialises an empty
 `/srv/ip-valet/postgres`, and only then. Never replace `postgres/password`
@@ -204,7 +206,8 @@ bound to it. The file is readable by sso-web's user (group 65532) and root
 only.
 
 **Changing the rules:** edit the file, then restart sso-web, which reads it at
-start, and check it. doco-cd has nothing to do: the repository did not change.
+start, and check it. stack-sync has nothing to do: the repository did not
+change.
 
 ```bash
 sudoedit /srv/ip-valet/config/sso-web/rules.conf
@@ -292,11 +295,12 @@ sudo install -d -m 0500 -o 1000 -g 1000 /srv/secrets/ip-valet/outpost
 read -rsp 'Outpost token: ' v; echo; printf '%s\n' "$v" | sudo install -m 0400 -o 1000 -g 1000 /dev/stdin /srv/secrets/ip-valet/outpost/token; unset v
 ```
 
-### 3. doco-cd's first deploy
+### 3. stack-sync's first deploy
 
-doco-cd starts PostgreSQL, the API and the outpost. sso-web waits for its
+stack-sync starts PostgreSQL, the API and the outpost. sso-web waits for its
 secrets directory (step 5): until it exists, Compose cannot create sso-web,
-the deployment fails for it, and doco-cd tries again on its next poll. Check:
+the deployment fails for it, and stack-sync tries again on its next run
+(`sudo stack-sync status` shows it). Check:
 
 ```bash
 docker ps --filter label=com.docker.compose.project=ip-valet --format 'table {{.Names}}\t{{.Status}}'
@@ -372,7 +376,7 @@ read -rsp 'sso-web client key: ' v; echo; printf '%s\n' "$v" | sudo install -m 0
 read -rsp 'OIDC client secret: ' v; echo; printf '%s\n' "$v" | sudo install -m 0400 -o 65532 -g 65532 /dev/stdin /srv/secrets/ip-valet/sso-web/oidc-client-secret; unset v
 ```
 
-doco-cd creates sso-web on its next poll. Then check it: the configuration,
+stack-sync creates sso-web on its next run. Then check it: the configuration,
 authentik, the key and every realm the rules name.
 
 ```bash
@@ -427,8 +431,9 @@ The CA and certificates are made exactly as in the ingress stack's
 with the endpoint name `ipvalet`:
 
 1. **The CA**, on your own machine, never on a VM: `ipvalet-ca.key` (keep it
-   offline) and `ipvalet.pem`, which goes to the ingress host
-   (`mtls_client_cas` in cloud-infra). A certificate, not a key: public.
+   offline) and `ipvalet.pem`, which goes to the ingress host (committed to
+   cloud-infra as `hosts/ip-valet/ipvalet-client-ca.pem`). A certificate, not
+   a key: public.
 2. **Per worker, dashboard or person**: the client makes its key and a
    request; you sign it for 30 days with the CA.
 3. **The worker**: `IPVALET_UNIFI_API_URL=https://ipvalet-api.holderhub.net`,
@@ -481,11 +486,12 @@ postgresql_databases:
 The dump runs over PostgreSQL's local socket inside its container, so it needs
 no password and no published port. The smoke test runs the same `pg_dump`.
 
-**Restoring onto an empty data disk:** stop doco-cd (`docker stop doco-cd`),
+**Restoring onto an empty data disk:** pause stack-sync
+(`sudo stack-sync pause restoring ip-valet`; it survives reboots),
 put the secrets back (or create a new database password pair, as in
 [First deploy](#first-deploy) step 2: the fresh PostgreSQL takes whichever is
 there), restore the rules file with `borgmatic extract`, start PostgreSQL
-alone, restore, then start the rest and doco-cd:
+alone, restore, then start the rest and resume stack-sync:
 
 ```bash
 curl -fsSLo /tmp/ip-valet-compose.yml https://raw.githubusercontent.com/PatrickH298/ipvalet-personal-deployment/main/compose.yml
@@ -500,17 +506,17 @@ borgmatic restore --archive latest
 ```
 
 ```bash
-docker compose -f /tmp/ip-valet-compose.yml up -d --wait && docker start doco-cd
+docker compose -f /tmp/ip-valet-compose.yml up -d --wait && sudo stack-sync resume
 ```
 
-The same project name as doco-cd's (`ip-valet`), so doco-cd adopts the
+The same project name as stack-sync's (`ip-valet`), so stack-sync adopts the
 containers. The API must not start on an empty database first: it would apply
 its migrations, and the restore would then collide with them.
 
 ## Updates
 
 Renovate opens a pull request for every image update. Nothing merges itself:
-merging deploys, through doco-cd, within its polling interval.
+merging deploys, through stack-sync, within about 3 minutes.
 
 | Pull request | What it is | Before merging |
 | --- | --- | --- |
@@ -548,7 +554,7 @@ PostgreSQL alone on the empty directory (it takes the password in
 
 ## Day to day
 
-doco-cd owns the deployment: change things through pull requests, and the
+stack-sync owns the deployment: change things through pull requests, and the
 rules in their file ([Rules](#rules)). On the VM, for looking:
 
 ```bash
@@ -635,7 +641,7 @@ docker restart ip-valet-api-1; unset p
   detection hosts reachable without one; a full sign-in through authentik,
   forward auth and sso-web's OpenID Connect, with the rules from the host; a
   registration reaching the API; client addresses believed from Traefik only;
-  `pg_dump` working; and a second start (as doco-cd does on every deploy)
+  `pg_dump` working; and a second start (as stack-sync does on every deploy)
   recreating nothing. `ci/compose.smoke.yaml` is its only change to
   `compose.yml`: there, authentik is on the same machine.
 

@@ -62,7 +62,7 @@ check "configuration from the host mounted read-only, and never created by Docke
    | select(.read_only != true or .bind.create_host_path != false) | "\($svc): \(.source)"'
 check "no named volumes: state lives on the data disk" \
   '(.volumes // {}) | keys[]'
-check "no env files: Compose would read them where it runs, inside doco-cd" \
+check "no env files: secrets are files under /srv/secrets/ip-valet, one directory per service" \
   '.services | to_entries[] | select(.value.env_file) | .key'
 check "no rules in this repository: no IPVALET_SSO_RULE_* variables" \
   '.services[].environment // {} | keys[] | select(startswith("IPVALET_SSO_RULE_"))'

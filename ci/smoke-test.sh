@@ -16,7 +16,7 @@
 #     a registration reaching the API; the detection hosts without forward
 #     auth;
 #   - client addresses believed from Traefik only;
-#   - pg_dump working for backups, and a second start (as doco-cd does on
+#   - pg_dump working for backups, and a second start (as stack-sync does on
 #     every deploy) changing nothing.
 #
 # CI only. It creates /srv/ip-valet, /srv/secrets/ip-valet, /srv/authentik and

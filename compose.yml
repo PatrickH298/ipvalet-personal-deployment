@@ -1,5 +1,6 @@
 # ip-valet on the ip-valet VM, behind the Traefik + CrowdSec ingress stack
-# (PatrickH298/traefik-crowdsec). doco-cd deploys this file from main.
+# (PatrickH298/traefik-crowdsec). stack-sync (PatrickH298/cloud-infra) deploys
+# this file from main.
 #
 # Built from ip-valet's own example (deploy/compose.example.yaml in
 # PatrickH298/ip-valet), with these deliberate differences (README.md,
