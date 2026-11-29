@@ -15,8 +15,8 @@ how to reproduce it against a stack started from this repository.
 
 ## Scope
 
-- In scope: the compose file, the ingress override, workflows, Renovate and
-  doco-cd configuration in this repository.
+- In scope: the compose file, the ingress override, workflows and Renovate
+  configuration in this repository.
 - Out of scope: vulnerabilities in ip-valet, authentik, Traefik, CrowdSec or
   PostgreSQL themselves; report those to their projects (ip-valet:
   <https://github.com/PatrickH298/ip-valet/security>, authentik:
