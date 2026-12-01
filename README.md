@@ -515,15 +515,16 @@ its migrations, and the restore would then collide with them.
 
 ## Updates
 
-Renovate opens a pull request for every image update. Nothing merges itself:
-merging deploys, through stack-sync, within about 3 minutes.
+Renovate opens a pull request for every image update. No image update merges
+itself: merging deploys, through stack-sync, within about 3 minutes. Only CI
+tooling merges itself, since it deploys nothing.
 
 | Pull request | What it is | Before merging |
 | --- | --- | --- |
 | **ip-valet images** | New digests of `ip-valet-api:main` and `ip-valet-sso-web:main`, together. ip-valet publishes no releases yet: its images follow its main branch, rebuilt on every change and weekly. | Read the ip-valet commits since the last update, especially API or configuration changes; check the smoke test |
 | **authentik outpost** | `ghcr.io/goauthentik/proxy`, patches for the running line apart from the next line, as in authentik-server | Merge authentik-server's update first. The *authentik outpost version* check fails while the outpost would be newer than authentik on its VM: re-run it once authentik is updated. |
 | **postgres** | New digests of `postgres:18-alpine` (minor versions and image fixes). Majors never come this way ([below](#postgresql-major-upgrades)). | Check the smoke test |
-| **CI tooling** | Actions and lint tools | Nothing to deploy |
+| **CI tooling** | Actions and lint tools. Merges itself once the required checks pass; a major update waits for you | Nothing to deploy |
 
 The smoke test runs every pull request end to end, against the ingress stack
 and authentik as their main branches are now: a broken ip-valet image, an
@@ -647,7 +648,8 @@ docker restart ip-valet-api-1; unset p
 
 `Lint`, `Compose config`, `authentik outpost version` and `Smoke test` work as
 required status checks. Actions are pinned by commit SHA and the lint tools by
-hash; Renovate keeps them current in one grouped pull request.
+hash; Renovate keeps them current in one grouped pull request, which merges
+itself once those checks pass.
 
 To run the smoke test elsewhere, on a disposable machine only:
 `CI=true ci/smoke-test.sh`, with `SMOKE_SANDBOX=true` where there is no IPv6 or
