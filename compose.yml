@@ -226,7 +226,7 @@ services:
   # embedded outpost cannot serve this one (README.md there, "Forward
   # authentication"). Same version as that authentik: CI checks it.
   authentik-outpost:
-    image: ghcr.io/goauthentik/proxy:2026.8.7@sha256:fb5173f4f41add451f20b65490248ddaebea70ff0b552ec7b2520ebfdaf61d36
+    image: ghcr.io/goauthentik/proxy:2026.11.0@sha256:4d698efc87bc338e5052c5cb194c061d771c7ccab200e9b1d6501c8cdf37f022
     <<: *hardening
     environment:
       AUTHENTIK_HOST: https://auth.holderhub.net
