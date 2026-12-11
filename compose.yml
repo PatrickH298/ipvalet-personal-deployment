@@ -43,7 +43,7 @@ services:
   # The database, on the "db" network with the API alone: nothing else can
   # reach it, and it has no route out.
   postgres:
-    image: docker.io/library/postgres:18-alpine@sha256:4239b4eefbca93fc6c8acc998198c6fdccfdf74d1c05f4aebf882998bdc01411
+    image: docker.io/library/postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
     <<: *hardening
     # The image's entrypoint starts as root, takes ownership of the data
     # directory and drops to the postgres user (uid 70): these capabilities
