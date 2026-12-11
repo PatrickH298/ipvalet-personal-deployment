@@ -1,0 +1,7 @@
+# actionlint's list of GitHub-hosted runner labels does not have ubuntu-26.04
+# yet (1.7.12 is the newest release), so it reports the label as unknown.
+# GitHub runs it: listing it here only stops that report. Remove this file
+# once an actionlint release knows the label.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
